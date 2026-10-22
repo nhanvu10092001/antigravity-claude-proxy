@@ -8,7 +8,12 @@
 import crypto from 'crypto';
 import { MIN_SIGNATURE_LENGTH, getModelFamily } from '../constants.js';
 import { EmptyResponseError } from '../errors.js';
-import { cacheSignature, cacheThinkingSignature } from '../format/signature-cache.js';
+import {
+    cacheSignature,
+    cacheThinkingSignature,
+    cacheThinkingByText,
+    cacheTurnThinkingByToolId
+} from '../format/signature-cache.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -24,10 +29,25 @@ export async function* streamSSEResponse(response, originalModel) {
     let blockIndex = 0;
     let currentBlockType = null;
     let currentThinkingSignature = '';
+    let currentThinkingText = '';
+    const turnThinkingBlocks = [];
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
     let stopReason = null;
+
+    const finalizeThinkingBlockCache = () => {
+        if (currentThinkingText && currentThinkingSignature && currentThinkingSignature.length >= MIN_SIGNATURE_LENGTH) {
+            const modelFamily = getModelFamily(originalModel);
+            cacheThinkingByText(currentThinkingText, currentThinkingSignature, modelFamily);
+            turnThinkingBlocks.push({
+                thinking: currentThinkingText,
+                signature: currentThinkingSignature,
+                modelFamily
+            });
+        }
+        currentThinkingText = '';
+    };
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -102,12 +122,15 @@ export async function* streamSSEResponse(response, originalModel) {
                             }
                             currentBlockType = 'thinking';
                             currentThinkingSignature = '';
+                            currentThinkingText = '';
                             yield {
                                 type: 'content_block_start',
                                 index: blockIndex,
                                 content_block: { type: 'thinking', thinking: '' }
                             };
                         }
+
+                        currentThinkingText += text;
 
                         if (signature && signature.length >= MIN_SIGNATURE_LENGTH) {
                             currentThinkingSignature = signature;
@@ -130,13 +153,16 @@ export async function* streamSSEResponse(response, originalModel) {
 
                         // Handle regular text
                         if (currentBlockType !== 'text') {
-                            if (currentBlockType === 'thinking' && currentThinkingSignature) {
-                                yield {
-                                    type: 'content_block_delta',
-                                    index: blockIndex,
-                                    delta: { type: 'signature_delta', signature: currentThinkingSignature }
-                                };
-                                currentThinkingSignature = '';
+                            if (currentBlockType === 'thinking') {
+                                finalizeThinkingBlockCache();
+                                if (currentThinkingSignature) {
+                                    yield {
+                                        type: 'content_block_delta',
+                                        index: blockIndex,
+                                        delta: { type: 'signature_delta', signature: currentThinkingSignature }
+                                    };
+                                    currentThinkingSignature = '';
+                                }
                             }
                             if (currentBlockType !== null) {
                                 yield { type: 'content_block_stop', index: blockIndex };
@@ -162,13 +188,16 @@ export async function* streamSSEResponse(response, originalModel) {
                         // The signature is a sibling to functionCall, not inside it
                         const functionCallSignature = part.thoughtSignature || '';
 
-                        if (currentBlockType === 'thinking' && currentThinkingSignature) {
-                            yield {
-                                type: 'content_block_delta',
-                                index: blockIndex,
-                                delta: { type: 'signature_delta', signature: currentThinkingSignature }
-                            };
-                            currentThinkingSignature = '';
+                        if (currentBlockType === 'thinking') {
+                            finalizeThinkingBlockCache();
+                            if (currentThinkingSignature) {
+                                yield {
+                                    type: 'content_block_delta',
+                                    index: blockIndex,
+                                    delta: { type: 'signature_delta', signature: currentThinkingSignature }
+                                };
+                                currentThinkingSignature = '';
+                            }
                         }
                         if (currentBlockType !== null) {
                             yield { type: 'content_block_stop', index: blockIndex };
@@ -195,6 +224,10 @@ export async function* streamSSEResponse(response, originalModel) {
                             cacheSignature(toolId, functionCallSignature);
                         }
 
+                        if (turnThinkingBlocks.length > 0) {
+                            cacheTurnThinkingByToolId(toolId, turnThinkingBlocks);
+                        }
+
                         yield {
                             type: 'content_block_start',
                             index: blockIndex,
@@ -211,13 +244,16 @@ export async function* streamSSEResponse(response, originalModel) {
                         };
                     } else if (part.inlineData) {
                         // Handle image content from Google format
-                        if (currentBlockType === 'thinking' && currentThinkingSignature) {
-                            yield {
-                                type: 'content_block_delta',
-                                index: blockIndex,
-                                delta: { type: 'signature_delta', signature: currentThinkingSignature }
-                            };
-                            currentThinkingSignature = '';
+                        if (currentBlockType === 'thinking') {
+                            finalizeThinkingBlockCache();
+                            if (currentThinkingSignature) {
+                                yield {
+                                    type: 'content_block_delta',
+                                    index: blockIndex,
+                                    delta: { type: 'signature_delta', signature: currentThinkingSignature }
+                                };
+                                currentThinkingSignature = '';
+                            }
                         }
                         if (currentBlockType !== null) {
                             yield { type: 'content_block_stop', index: blockIndex };
@@ -267,12 +303,15 @@ export async function* streamSSEResponse(response, originalModel) {
     } else {
         // Close any open block
         if (currentBlockType !== null) {
-            if (currentBlockType === 'thinking' && currentThinkingSignature) {
-                yield {
-                    type: 'content_block_delta',
-                    index: blockIndex,
-                    delta: { type: 'signature_delta', signature: currentThinkingSignature }
-                };
+            if (currentBlockType === 'thinking') {
+                finalizeThinkingBlockCache();
+                if (currentThinkingSignature) {
+                    yield {
+                        type: 'content_block_delta',
+                        index: blockIndex,
+                        delta: { type: 'signature_delta', signature: currentThinkingSignature }
+                    };
+                }
             }
             yield { type: 'content_block_stop', index: blockIndex };
         }

@@ -18,6 +18,18 @@ import { forceRefresh } from './auth/token-extractor.js';
 import { REQUEST_BODY_LIMIT, normalizeModelName } from './constants.js';
 import { AccountManager } from './account-manager/index.js';
 import { clearThinkingSignatureCache } from './format/signature-cache.js';
+import {
+    resolveThinkingFormat,
+    convertOpenAIChatToAnthropic,
+    convertAnthropicToOpenAIChat,
+    streamOpenAIChatCompletion,
+    convertOpenAICompletionsToAnthropic,
+    convertAnthropicToOpenAICompletions,
+    streamOpenAICompletions,
+    convertOpenAIResponsesToAnthropic,
+    convertAnthropicToOpenAIResponses,
+    streamOpenAIResponses
+} from './format/index.js';
 import { formatDuration } from './utils/helpers.js';
 import { logger } from './utils/logger.js';
 import usageStats from './modules/usage-stats.js';
@@ -79,8 +91,9 @@ async function ensureInitialized() {
 app.use(cors());
 app.use(express.json({ limit: REQUEST_BODY_LIMIT }));
 
-// API Key authentication middleware for /v1/* endpoints
-app.use('/v1', (req, res, next) => {
+// API Key authentication middleware for /v1/* and root OpenAI-compatible alias endpoints
+const API_AUTH_PATHS = ['/v1', '/chat/completions', '/responses', '/completions', '/models'];
+app.use(API_AUTH_PATHS, (req, res, next) => {
     // Skip validation if apiKey is not configured
     if (!config.apiKey) {
         return next();
@@ -102,6 +115,8 @@ app.use('/v1', (req, res, next) => {
             type: 'error',
             error: {
                 type: 'authentication_error',
+                code: 'invalid_api_key',
+                param: null,
                 message: 'Invalid or missing API key'
             }
         });
@@ -651,9 +666,68 @@ app.post('/refresh-token', async (req, res) => {
 });
 
 /**
+ * Resolve model mapping, validate against Antigravity's supported models,
+ * and perform optimistic rate-limit reset if all accounts are rate-limited.
+ *
+ * @param {string} rawModelInput - Raw model string from client request
+ * @param {Object|boolean|undefined} requestedThinking - Thinking configuration
+ * @returns {Promise<{ rawModel: string, modelId: string, effectiveThinking: Object|boolean|undefined }>}
+ */
+async function resolveAndValidateModel(rawModelInput, requestedThinking) {
+    const rawModel = (rawModelInput || 'claude-3-5-sonnet-20241022').trim();
+    let requestedModel = normalizeModelName(rawModel);
+    const modelMapping = config.modelMapping || {};
+    let mappedEntry = modelMapping[rawModel] || modelMapping[requestedModel];
+    if (!mappedEntry) {
+        const lowerRequested = requestedModel.toLowerCase();
+        for (const [key, val] of Object.entries(modelMapping)) {
+            if (val && normalizeModelName(key).toLowerCase() === lowerRequested) {
+                mappedEntry = val;
+                break;
+            }
+        }
+    }
+    if (mappedEntry?.mapping) {
+        const targetModel = normalizeModelName(mappedEntry.mapping);
+        logger.info(`[Server] Mapping model ${rawModel} -> ${targetModel}`);
+        requestedModel = targetModel;
+    } else if (typeof mappedEntry === 'string' && mappedEntry.trim()) {
+        const targetModel = normalizeModelName(mappedEntry.trim());
+        logger.info(`[Server] Mapping model ${rawModel} -> ${targetModel}`);
+        requestedModel = targetModel;
+    }
+
+    const effectiveThinking = (mappedEntry?.thinking === false || mappedEntry?.disableThinking === true)
+        ? { type: 'disabled' }
+        : requestedThinking;
+
+    const modelId = requestedModel;
+
+    // Validate model ID before processing
+    const { account: validationAccount } = accountManager.selectAccount();
+    if (validationAccount) {
+        const token = await accountManager.getTokenForAccount(validationAccount);
+        const projectId = validationAccount.subscription?.projectId || null;
+        const valid = await isValidModel(modelId, token, projectId);
+
+        if (!valid) {
+            throw new Error(`invalid_request_error: Invalid model: ${modelId}. Use /v1/models to see available models.`);
+        }
+    }
+
+    // Optimistic Retry: If ALL accounts are rate-limited for this model, reset them to force a fresh check.
+    if (accountManager.isAllRateLimited(modelId)) {
+        logger.warn(`[Server] All accounts rate-limited for ${modelId}. Resetting state for optimistic retry.`);
+        accountManager.resetAllRateLimits();
+    }
+
+    return { rawModel, modelId, effectiveThinking };
+}
+
+/**
  * List models endpoint (OpenAI-compatible format)
  */
-app.get('/v1/models', async (req, res) => {
+app.get(['/v1/models', '/models'], async (req, res) => {
     try {
         await ensureInitialized();
         const { account } = accountManager.selectAccount();
@@ -662,12 +736,32 @@ app.get('/v1/models', async (req, res) => {
                 type: 'error',
                 error: {
                     type: 'api_error',
+                    code: 'service_unavailable',
+                    param: null,
                     message: 'No accounts available'
                 }
             });
         }
         const token = await accountManager.getTokenForAccount(account);
         const models = await listModels(token);
+
+        // Include custom aliases configured in config.modelMapping if not already listed
+        const modelMapping = config.modelMapping || {};
+        const existingIds = new Set((models.data || []).map(m => m.id));
+        for (const [aliasKey, mappingVal] of Object.entries(modelMapping)) {
+            const target = typeof mappingVal === 'string' ? mappingVal : mappingVal?.mapping;
+            if (aliasKey && target && !existingIds.has(aliasKey)) {
+                models.data.push({
+                    id: aliasKey,
+                    object: 'model',
+                    created: Math.floor(Date.now() / 1000),
+                    owned_by: 'antigravity',
+                    description: `${aliasKey} -> ${target}`
+                });
+                existingIds.add(aliasKey);
+            }
+        }
+
         res.json(models);
     } catch (error) {
         logger.error('[API] Error listing models:', error);
@@ -675,6 +769,73 @@ app.get('/v1/models', async (req, res) => {
             type: 'error',
             error: {
                 type: 'api_error',
+                code: 'internal_error',
+                param: null,
+                message: error.message
+            }
+        });
+    }
+});
+
+/**
+ * Retrieve a single model endpoint (OpenAI-compatible format)
+ * GET /v1/models/:model
+ */
+app.get(['/v1/models/:model', '/models/:model'], async (req, res) => {
+    try {
+        await ensureInitialized();
+        const requestedId = req.params.model;
+        const { account } = accountManager.selectAccount();
+        if (!account) {
+            return res.status(503).json({
+                type: 'error',
+                error: {
+                    type: 'api_error',
+                    code: 'service_unavailable',
+                    param: null,
+                    message: 'No accounts available'
+                }
+            });
+        }
+
+        const token = await accountManager.getTokenForAccount(account);
+        const projectId = account.subscription?.projectId || null;
+
+        // Check if mapped in config.modelMapping or valid in Antigravity
+        const normalizedId = normalizeModelName(requestedId);
+        const mappedEntry = config.modelMapping?.[requestedId] || config.modelMapping?.[normalizedId];
+        const targetId = normalizeModelName(
+            (typeof mappedEntry === 'string' ? mappedEntry : mappedEntry?.mapping) || normalizedId
+        );
+
+        const valid = await isValidModel(targetId, token, projectId);
+        if (!valid) {
+            return res.status(404).json({
+                type: 'error',
+                error: {
+                    type: 'invalid_request_error',
+                    code: 'model_not_found',
+                    param: 'model',
+                    message: `The model '${requestedId}' does not exist`
+                }
+            });
+        }
+
+        res.json({
+            id: requestedId,
+            object: 'model',
+            created: Math.floor(Date.now() / 1000),
+            owned_by: 'anthropic',
+            description: requestedId
+        });
+    } catch (error) {
+        logger.error('[API] Error retrieving model:', error);
+        res.status(500).json({
+            type: 'error',
+            error: {
+                type: 'api_error',
+                code: 'internal_error',
+                param: null,
                 message: error.message
             }
         });
@@ -720,52 +881,11 @@ app.post('/v1/messages', async (req, res) => {
             thinking,
             top_p,
             top_k,
-            temperature
+            temperature,
+            response_format
         } = req.body;
 
-        // Resolve model mapping and normalize [1m] suffix / built-in aliases (e.g. gemini-4-argon -> gemini-4-argon-high)
-        const rawModel = (model || 'claude-3-5-sonnet-20241022').trim();
-        let requestedModel = normalizeModelName(rawModel);
-        const modelMapping = config.modelMapping || {};
-        let mappedEntry = modelMapping[rawModel] || modelMapping[requestedModel];
-        if (!mappedEntry) {
-            const lowerRequested = requestedModel.toLowerCase();
-            for (const [key, val] of Object.entries(modelMapping)) {
-                if (val && normalizeModelName(key).toLowerCase() === lowerRequested) {
-                    mappedEntry = val;
-                    break;
-                }
-            }
-        }
-        if (mappedEntry?.mapping) {
-            const targetModel = normalizeModelName(mappedEntry.mapping);
-            logger.info(`[Server] Mapping model ${rawModel} -> ${targetModel}`);
-            requestedModel = targetModel;
-        }
-        const effectiveThinking = (mappedEntry?.thinking === false || mappedEntry?.disableThinking === true)
-            ? { type: 'disabled' }
-            : thinking;
-
-        const modelId = requestedModel;
-
-        // Validate model ID before processing
-        const { account: validationAccount } = accountManager.selectAccount();
-        if (validationAccount) {
-            const token = await accountManager.getTokenForAccount(validationAccount);
-            const projectId = validationAccount.subscription?.projectId || null;
-            const valid = await isValidModel(modelId, token, projectId);
-
-            if (!valid) {
-                throw new Error(`invalid_request_error: Invalid model: ${modelId}. Use /v1/models to see available models.`);
-            }
-        }
-
-        // Optimistic Retry: If ALL accounts are rate-limited for this model, reset them to force a fresh check.
-        // If we have some available accounts, we try them first.
-        if (accountManager.isAllRateLimited(modelId)) {
-            logger.warn(`[Server] All accounts rate-limited for ${modelId}. Resetting state for optimistic retry.`);
-            accountManager.resetAllRateLimits();
-        }
+        const { modelId, effectiveThinking } = await resolveAndValidateModel(model, thinking);
 
         // Validate required fields
         if (!messages || !Array.isArray(messages)) {
@@ -795,7 +915,8 @@ app.post('/v1/messages', async (req, res) => {
             thinking: effectiveThinking,
             top_p,
             top_k,
-            temperature
+            temperature,
+            response_format
         };
 
         logger.info(`[API] Request for model: ${request.model}, stream: ${!!stream}`);
@@ -917,6 +1038,276 @@ app.post('/v1/messages', async (req, res) => {
                 }
             });
         }
+    }
+});
+
+/**
+ * Shared error handler for OpenAI-compatible endpoints
+ */
+async function handleOpenAIApiError(error, res) {
+    logger.error('[OpenAI API] Error:', error);
+    let { errorType, statusCode, errorMessage } = parseError(error);
+
+    if (errorType === 'authentication_error') {
+        logger.warn('[OpenAI API] Token might be expired, attempting refresh...');
+        try {
+            accountManager.clearProjectCache();
+            accountManager.clearTokenCache();
+            await forceRefresh();
+            errorMessage = 'Token was expired and has been refreshed. Please retry your request.';
+        } catch {
+            errorMessage = 'Could not refresh token. Make sure Antigravity is running.';
+        }
+    }
+
+    const errorPayload = {
+        type: 'error',
+        error: {
+            message: errorMessage,
+            type: errorType,
+            param: null,
+            code: errorType
+        }
+    };
+
+    if (res.headersSent) {
+        res.write(`data: ${JSON.stringify(errorPayload)}\n\ndata: [DONE]\n\n`);
+        res.end();
+    } else {
+        res.status(statusCode).json(errorPayload);
+    }
+}
+
+/**
+ * OpenAI-compatible Chat Completions API
+ * POST /v1/chat/completions & POST /chat/completions
+ */
+app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
+    try {
+        await ensureInitialized();
+
+        const { messages } = req.body || {};
+        if (!messages || !Array.isArray(messages)) {
+            return res.status(400).json({
+                type: 'error',
+                error: {
+                    message: 'messages is required and must be an array',
+                    type: 'invalid_request_error',
+                    param: 'messages',
+                    code: 'invalid_request_error'
+                }
+            });
+        }
+
+        const anthropicRequest = convertOpenAIChatToAnthropic(req.body);
+        const { rawModel, modelId, effectiveThinking } = await resolveAndValidateModel(
+            req.body.model,
+            anthropicRequest.thinking
+        );
+
+        anthropicRequest.model = modelId;
+        anthropicRequest.thinking = effectiveThinking;
+
+        const thinkingFormat = resolveThinkingFormat(req, config);
+        const includeUsage = Boolean(req.body.stream_options?.include_usage);
+        const isLegacyFunctions = Boolean(!req.body.tools && Array.isArray(req.body.functions));
+
+        logger.info(`[OpenAI API] Chat completions request for model: ${anthropicRequest.model}, stream: ${!!anthropicRequest.stream}`);
+
+        if (anthropicRequest.stream) {
+            try {
+                const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const firstRaw = await rawGenerator.next();
+
+                res.status(200);
+                res.setHeader('Content-Type', 'text/event-stream');
+                res.setHeader('Cache-Control', 'no-cache');
+                res.setHeader('Connection', 'keep-alive');
+                res.setHeader('X-Accel-Buffering', 'no');
+                res.flushHeaders();
+
+                const replayGenerator = (async function* () {
+                    if (!firstRaw.done) {
+                        yield firstRaw.value;
+                    }
+                    yield* rawGenerator;
+                })();
+
+                for await (const chunk of streamOpenAIChatCompletion(replayGenerator, rawModel, {
+                    thinkingFormat,
+                    includeUsage,
+                    isLegacyFunctions
+                })) {
+                    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+                    if (res.flush) res.flush();
+                }
+
+                res.write('data: [DONE]\n\n');
+                if (res.flush) res.flush();
+                res.end();
+            } catch (streamError) {
+                await handleOpenAIApiError(streamError, res);
+            }
+        } else {
+            const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
+            const openaiResponse = convertAnthropicToOpenAIChat(anthropicResponse, rawModel, {
+                thinkingFormat,
+                isLegacyFunctions
+            });
+            res.json(openaiResponse);
+        }
+    } catch (error) {
+        await handleOpenAIApiError(error, res);
+    }
+});
+
+/**
+ * OpenAI-compatible Responses API
+ * POST /v1/responses & POST /responses
+ */
+app.post(['/v1/responses', '/responses'], async (req, res) => {
+    try {
+        await ensureInitialized();
+
+        const { input, messages } = req.body || {};
+        if (input === undefined && !Array.isArray(messages)) {
+            return res.status(400).json({
+                type: 'error',
+                error: {
+                    message: 'input (or messages) is required',
+                    type: 'invalid_request_error',
+                    param: 'input',
+                    code: 'invalid_request_error'
+                }
+            });
+        }
+
+        const anthropicRequest = convertOpenAIResponsesToAnthropic(req.body);
+        const { rawModel, modelId, effectiveThinking } = await resolveAndValidateModel(
+            req.body.model,
+            anthropicRequest.thinking
+        );
+
+        anthropicRequest.model = modelId;
+        anthropicRequest.thinking = effectiveThinking;
+
+        logger.info(`[OpenAI API] Responses request for model: ${anthropicRequest.model}, stream: ${!!anthropicRequest.stream}`);
+
+        if (anthropicRequest.stream) {
+            try {
+                const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const firstRaw = await rawGenerator.next();
+
+                res.status(200);
+                res.setHeader('Content-Type', 'text/event-stream');
+                res.setHeader('Cache-Control', 'no-cache');
+                res.setHeader('Connection', 'keep-alive');
+                res.setHeader('X-Accel-Buffering', 'no');
+                res.flushHeaders();
+
+                const replayGenerator = (async function* () {
+                    if (!firstRaw.done) {
+                        yield firstRaw.value;
+                    }
+                    yield* rawGenerator;
+                })();
+
+                for await (const sseEvent of streamOpenAIResponses(replayGenerator, rawModel, {
+                    anthropicRequest,
+                    previousResponseId: req.body.previous_response_id
+                })) {
+                    res.write(`event: ${sseEvent.event}\ndata: ${JSON.stringify(sseEvent.data)}\n\n`);
+                    if (res.flush) res.flush();
+                }
+
+                res.end();
+            } catch (streamError) {
+                await handleOpenAIApiError(streamError, res);
+            }
+        } else {
+            const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
+            const openaiResponse = convertAnthropicToOpenAIResponses(anthropicResponse, rawModel, {
+                anthropicRequest,
+                previousResponseId: req.body.previous_response_id
+            });
+            res.json(openaiResponse);
+        }
+    } catch (error) {
+        await handleOpenAIApiError(error, res);
+    }
+});
+
+/**
+ * OpenAI-compatible Legacy Completions API
+ * POST /v1/completions & POST /completions
+ */
+app.post(['/v1/completions', '/completions'], async (req, res) => {
+    try {
+        await ensureInitialized();
+
+        const { prompt } = req.body || {};
+        if (prompt === undefined || prompt === null) {
+            return res.status(400).json({
+                type: 'error',
+                error: {
+                    message: 'prompt is required',
+                    type: 'invalid_request_error',
+                    param: 'prompt',
+                    code: 'invalid_request_error'
+                }
+            });
+        }
+
+        const anthropicRequest = convertOpenAICompletionsToAnthropic(req.body);
+        const { rawModel, modelId, effectiveThinking } = await resolveAndValidateModel(
+            req.body.model,
+            anthropicRequest.thinking
+        );
+
+        anthropicRequest.model = modelId;
+        anthropicRequest.thinking = effectiveThinking;
+
+        const includeUsage = Boolean(req.body.stream_options?.include_usage);
+
+        logger.info(`[OpenAI API] Completions request for model: ${anthropicRequest.model}, stream: ${!!anthropicRequest.stream}`);
+
+        if (anthropicRequest.stream) {
+            try {
+                const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const firstRaw = await rawGenerator.next();
+
+                res.status(200);
+                res.setHeader('Content-Type', 'text/event-stream');
+                res.setHeader('Cache-Control', 'no-cache');
+                res.setHeader('Connection', 'keep-alive');
+                res.setHeader('X-Accel-Buffering', 'no');
+                res.flushHeaders();
+
+                const replayGenerator = (async function* () {
+                    if (!firstRaw.done) {
+                        yield firstRaw.value;
+                    }
+                    yield* rawGenerator;
+                })();
+
+                for await (const chunk of streamOpenAICompletions(replayGenerator, rawModel, { includeUsage })) {
+                    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+                    if (res.flush) res.flush();
+                }
+
+                res.write('data: [DONE]\n\n');
+                if (res.flush) res.flush();
+                res.end();
+            } catch (streamError) {
+                await handleOpenAIApiError(streamError, res);
+            }
+        } else {
+            const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
+            const openaiResponse = convertAnthropicToOpenAICompletions(anthropicResponse, rawModel);
+            res.json(openaiResponse);
+        }
+    } catch (error) {
+        await handleOpenAIApiError(error, res);
     }
 });
 

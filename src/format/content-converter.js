@@ -81,6 +81,23 @@ export function convertContentToParts(content, isClaudeModel = false, isGeminiMo
                     }
                 });
             }
+        } else if (block.type === 'audio') {
+            // Handle audio content (e.g. from OpenAI input_audio)
+            if (block.source?.type === 'base64') {
+                parts.push({
+                    inlineData: {
+                        mimeType: block.source.media_type || 'audio/wav',
+                        data: block.source.data
+                    }
+                });
+            } else if (block.source?.type === 'url') {
+                parts.push({
+                    fileData: {
+                        mimeType: block.source.media_type || 'audio/wav',
+                        fileUri: block.source.url
+                    }
+                });
+            }
         } else if (block.type === 'tool_use') {
             // Convert tool_use to functionCall (Google format)
             // For Claude models, include the id field

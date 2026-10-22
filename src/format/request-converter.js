@@ -52,7 +52,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
     // before any other processing, following the pattern from Antigravity-Manager.
     const messages = cleanCacheControl(anthropicRequest.messages || []);
 
-    const { system, max_tokens, temperature, top_p, top_k, stop_sequences, tools, tool_choice, thinking } = anthropicRequest;
+    const { system, max_tokens, temperature, top_p, top_k, stop_sequences, tools, tool_choice, thinking, response_format } = anthropicRequest;
     const modelName = anthropicRequest.model || '';
     const modelFamily = getModelFamily(modelName);
     const isClaudeModel = modelFamily === 'claude';
@@ -275,14 +275,76 @@ export function convertAnthropicToGoogle(anthropicRequest) {
         googleRequest.tools = [{ functionDeclarations }];
         logger.debug(`[RequestConverter] Tools: ${JSON.stringify(googleRequest.tools).substring(0, 300)}`);
 
-        // For Claude models, set functionCallingConfig.mode = "VALIDATED"
-        // This ensures strict parameter validation (matches opencode-antigravity-auth)
-        if (isClaudeModel) {
+        // Configure functionCallingConfig based on tool_choice (or default to VALIDATED for Claude)
+        const choiceType = typeof tool_choice === 'string' ? tool_choice : tool_choice?.type;
+        const targetToolName = tool_choice?.name || tool_choice?.function?.name;
+
+        if (choiceType === 'none') {
+            googleRequest.toolConfig = {
+                functionCallingConfig: {
+                    mode: 'NONE'
+                }
+            };
+        } else if ((choiceType === 'tool' || choiceType === 'function') && targetToolName) {
+            const sanitizedTarget = String(targetToolName).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+            googleRequest.toolConfig = {
+                functionCallingConfig: {
+                    mode: 'ANY',
+                    allowedFunctionNames: [sanitizedTarget]
+                }
+            };
+        } else if (choiceType === 'any' || choiceType === 'required') {
+            googleRequest.toolConfig = {
+                functionCallingConfig: {
+                    mode: 'ANY'
+                }
+            };
+        } else if (isClaudeModel) {
+            // For Claude models, set functionCallingConfig.mode = "VALIDATED"
+            // This ensures strict parameter validation (matches opencode-antigravity-auth)
             googleRequest.toolConfig = {
                 functionCallingConfig: {
                     mode: 'VALIDATED'
                 }
             };
+        }
+    }
+
+    // Handle response_format (JSON object mode and Structured Outputs json_schema)
+    if (response_format && typeof response_format === 'object') {
+        const appendSystemHint = (hintText) => {
+            if (!googleRequest.systemInstruction) {
+                googleRequest.systemInstruction = { parts: [{ text: hintText }] };
+            } else {
+                const lastPart = googleRequest.systemInstruction.parts[googleRequest.systemInstruction.parts.length - 1];
+                if (lastPart && lastPart.text) {
+                    lastPart.text = `${lastPart.text}\n\n${hintText}`;
+                } else {
+                    googleRequest.systemInstruction.parts.push({ text: hintText });
+                }
+            }
+        };
+
+        if (response_format.type === 'json_object') {
+            if (isGeminiModel && (!tools || tools.length === 0)) {
+                googleRequest.generationConfig.responseMimeType = 'application/json';
+            }
+            appendSystemHint('IMPORTANT: Respond with a valid JSON object only. Do not wrap the JSON in markdown code fences or add explanatory text.');
+        } else if (response_format.type === 'json_schema') {
+            const schemaSpec = response_format.json_schema || {};
+            const rawSchema = schemaSpec.schema || response_format.schema;
+            if (isGeminiModel && (!tools || tools.length === 0) && rawSchema) {
+                googleRequest.generationConfig.responseMimeType = 'application/json';
+                googleRequest.generationConfig.responseSchema = cleanSchema(sanitizeSchema(rawSchema));
+            }
+            if (rawSchema) {
+                const schemaName = schemaSpec.name ? ` (${schemaSpec.name})` : '';
+                appendSystemHint(
+                    `IMPORTANT: Respond with a valid JSON object${schemaName} that strictly conforms to the following JSON Schema. Do not wrap the JSON in markdown code fences or include any text outside the JSON:\n${JSON.stringify(rawSchema)}`
+                );
+            } else {
+                appendSystemHint('IMPORTANT: Respond with a valid JSON object only.');
+            }
         }
     }
 

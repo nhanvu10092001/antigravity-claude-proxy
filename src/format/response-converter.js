@@ -5,7 +5,12 @@
 
 import crypto from 'crypto';
 import { MIN_SIGNATURE_LENGTH, getModelFamily } from '../constants.js';
-import { cacheSignature, cacheThinkingSignature } from './signature-cache.js';
+import {
+    cacheSignature,
+    cacheThinkingSignature,
+    cacheThinkingByText,
+    cacheTurnThinkingByToolId
+} from './signature-cache.js';
 
 /**
  * Convert Google Generative AI response to Anthropic Messages API format
@@ -25,6 +30,7 @@ export function convertGoogleToAnthropic(googleResponse, model) {
 
     // Convert parts to Anthropic content blocks
     const anthropicContent = [];
+    const turnThinkingBlocks = [];
     let hasToolCalls = false;
 
     for (const part of parts) {
@@ -37,6 +43,12 @@ export function convertGoogleToAnthropic(googleResponse, model) {
                 if (signature && signature.length >= MIN_SIGNATURE_LENGTH) {
                     const modelFamily = getModelFamily(model);
                     cacheThinkingSignature(signature, modelFamily);
+                    cacheThinkingByText(part.text, signature, modelFamily);
+                    turnThinkingBlocks.push({
+                        thinking: part.text,
+                        signature,
+                        modelFamily
+                    });
                 }
 
                 // Include thinking blocks in the response for Claude Code
@@ -67,6 +79,10 @@ export function convertGoogleToAnthropic(googleResponse, model) {
                 toolUseBlock.thoughtSignature = part.thoughtSignature;
                 // Cache for future requests (Claude Code may strip this field)
                 cacheSignature(toolId, part.thoughtSignature);
+            }
+
+            if (turnThinkingBlocks.length > 0) {
+                cacheTurnThinkingByToolId(toolId, turnThinkingBlocks);
             }
 
             anthropicContent.push(toolUseBlock);
