@@ -41,17 +41,17 @@ document.addEventListener('alpine:init', () => {
         // For simplicity, let's keep relevant filters here.
 
         init() {
-            // Restore from cache first for instant render
-            this.loadFromCache();
-
-            // Restore placeholder mode from persisted settings
-            // Read localStorage directly since settings store may not be initialized yet
+            // Force disable placeholder mode in persisted settings if it was enabled
             try {
                 const saved = JSON.parse(localStorage.getItem('antigravity_settings') || '{}');
                 if (saved.placeholderMode) {
-                    this.setPlaceholderMode(true, saved.placeholderIncludeReal !== false);
+                    saved.placeholderMode = false;
+                    localStorage.setItem('antigravity_settings', JSON.stringify(saved));
                 }
             } catch (e) { /* ignore parse errors */ }
+
+            // Restore from cache first for instant render
+            this.loadFromCache();
 
             // Watch filters to recompute
             // Alpine stores don't have $watch automatically unless inside a component?
@@ -77,7 +77,8 @@ document.addEventListener('alpine:init', () => {
 
                     // Basic validity check
                     if (data.accounts && data.models) {
-                        this.accounts = data.accounts;
+                        const placeholderEmails = new Set(['alice@workspace.dev', 'bob@company.io', 'charlie@example.org', 'diana@test.net']);
+                        this.accounts = data.accounts.filter(acc => !placeholderEmails.has(acc.email));
                         this.models = data.models;
                         this.modelConfig = data.modelConfig || {};
                         this.usageHistory = data.usageHistory || {};
@@ -434,58 +435,7 @@ document.addEventListener('alpine:init', () => {
          * Generate placeholder account and model data for UI testing
          */
         _generatePlaceholderData() {
-            const models = [
-                'claude-opus-4-6-thinking',
-                'claude-sonnet-4-6',
-                'gemini-3.8-flash-tiered',
-                'gemini-3.6-flash-high',
-                'gemini-3.6-flash-low',
-                'gemini-3.5-flash-low'
-            ];
-
-            const tiers = ['ultra', 'pro', 'pro', 'free'];
-            const names = ['alice', 'bob', 'charlie', 'diana'];
-            const domains = ['workspace.dev', 'company.io', 'example.org', 'test.net'];
-
-            const accounts = names.map((name, i) => {
-                const email = `${name}@${domains[i]}`;
-                const tier = tiers[i];
-
-                // Generate varied quota per model per account
-                const limits = {};
-                models.forEach((modelId, mi) => {
-                    // Create a deterministic but varied fraction
-                    const seed = ((i * 7 + mi * 13) % 100);
-                    const fraction = seed < 10 ? 0 : seed / 100;
-                    const resetTime = fraction === 0
-                        ? new Date(Date.now() + (30 + i * 15) * 60000).toISOString()
-                        : null;
-                    limits[modelId] = {
-                        remaining: Math.round(fraction * 100) + '%',
-                        remainingFraction: fraction,
-                        resetTime
-                    };
-                });
-
-                return {
-                    email,
-                    status: i === 3 ? 'invalid' : 'ok',
-                    error: i === 3 ? 'Token expired' : null,
-                    source: i === 0 ? 'database' : 'oauth',
-                    enabled: i !== 2 ? true : false,
-                    projectId: `proj-${name}-${1000 + i}`,
-                    isInvalid: i === 3,
-                    invalidReason: i === 3 ? 'Token expired' : null,
-                    lastUsed: new Date(Date.now() - i * 3600000).toISOString(),
-                    modelRateLimits: {},
-                    quotaThreshold: i === 1 ? 0.15 : undefined,
-                    modelQuotaThresholds: i === 0 ? { 'claude-opus-4-6-thinking': 0.25 } : {},
-                    subscription: { tier, projectId: `proj-${name}-${1000 + i}`, detectedAt: Date.now() },
-                    limits
-                };
-            });
-
-            return { accounts, models };
+            return { accounts: [], models: [] };
         },
 
         /**

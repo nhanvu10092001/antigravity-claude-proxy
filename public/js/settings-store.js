@@ -39,6 +39,7 @@ document.addEventListener('alpine:init', () => {
                     // Only load keys that exist in our default state (safety)
                     if (this.hasOwnProperty(k)) this[k] = parsed[k];
                 });
+                this.placeholderMode = false;
             }
         },
 
