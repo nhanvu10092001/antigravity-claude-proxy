@@ -1,4 +1,4 @@
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import { platform, homedir } from 'os';
 import { join } from 'path';
 import { existsSync, readFileSync } from 'fs';
@@ -6,27 +6,33 @@ import { existsSync, readFileSync } from 'fs';
 /**
  * Intelligent Version Detection for Antigravity
  *
- * Detects versions from the local Antigravity installation's product.json.
- * Two version values are tracked:
+ * Detects versions from the local Antigravity installation's product.json
+ * or Antigravity 2.x bundle (Info.plist + language_server --stamp).
+ * Three values are tracked:
  *   - "version" field      → X-Client-Version header (API version gate)
  *   - "ideVersion" field   → User-Agent version string
+ *   - "cl" (changelist)    → User-Agent cl=<changelist> parameter (required for Gemini 4 Argon+)
  *
  * Detection priority (for each):
  *   1. Environment variable override
- *   2. product.json from local Antigravity app
+ *   2. product.json / language_server --stamp from local Antigravity app
  *   3. OS-specific detection (macOS plist / Windows exe)
  *   4. Hardcoded fallback
  */
 
-// Fallback for User-Agent version (ideVersion in product.json)
-const FALLBACK_USER_AGENT_VERSION = process.env.FALLBACK_ANTIGRAVITY_VERSION || '2.0.3';
+// Fallback for User-Agent version (ideVersion in product.json / CFBundleShortVersionString)
+const FALLBACK_USER_AGENT_VERSION = process.env.FALLBACK_ANTIGRAVITY_VERSION || '2.24.0';
 
 // Fallback for X-Client-Version (top-level "version" in product.json)
 // Can be overridden via ANTIGRAVITY_CLIENT_VERSION_FALLBACK env var
 const FALLBACK_CLIENT_VERSION = process.env.ANTIGRAVITY_CLIENT_VERSION_FALLBACK || '1.110.0';
 
+// Fallback for Antigravity 2.x language_server build changelist (cl=...)
+const FALLBACK_BUILD_CL = process.env.ANTIGRAVITY_BUILD_CL_FALLBACK || '1000335682';
+
 let cachedUserAgent = null;
 let cachedClientVersion = null;
+let cachedBuildCl = null;
 let cachedProductJson = undefined; // undefined = not yet attempted
 let loggedVersionInfo = false;
 
@@ -118,6 +124,70 @@ function logVersionInfo(version, source) {
 }
 
 /**
+ * Returns platform-specific search paths for the Antigravity language_server binary.
+ */
+function getLanguageServerPaths() {
+    const os = platform();
+    const paths = [];
+
+    if (os === 'darwin') {
+        paths.push('/Applications/Antigravity.app/Contents/Resources/bin/language_server');
+        paths.push(join(homedir(), 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'bin', 'language_server'));
+    } else if (os === 'win32') {
+        const localAppData = process.env.LOCALAPPDATA;
+        const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+        if (localAppData) {
+            paths.push(join(localAppData, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'));
+        }
+        paths.push(join(programFiles, 'Antigravity', 'resources', 'bin', 'language_server.exe'));
+    } else {
+        paths.push('/usr/share/antigravity/resources/bin/language_server');
+        paths.push('/opt/antigravity/resources/bin/language_server');
+        paths.push('/opt/Antigravity/resources/bin/language_server');
+        paths.push(join(homedir(), '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server'));
+        paths.push('/snap/antigravity/current/resources/bin/language_server');
+    }
+
+    return paths;
+}
+
+/**
+ * Detect the Antigravity language_server build changelist (CL).
+ * Runs `language_server --stamp` and extracts "Built at CL: <number>".
+ * @returns {string} Build changelist number
+ */
+export function getBuildCl() {
+    if (cachedBuildCl) return cachedBuildCl;
+
+    if (process.env.ANTIGRAVITY_BUILD_CL) {
+        cachedBuildCl = process.env.ANTIGRAVITY_BUILD_CL.trim();
+        return cachedBuildCl;
+    }
+
+    for (const binPath of getLanguageServerPaths()) {
+        try {
+            if (existsSync(binPath)) {
+                const output = execFileSync(binPath, ['--stamp'], {
+                    encoding: 'utf8',
+                    timeout: 3000,
+                    stdio: ['ignore', 'pipe', 'ignore']
+                });
+                const match = output.match(/Built at CL:\s*(\d+)/);
+                if (match && match[1]) {
+                    cachedBuildCl = match[1];
+                    return cachedBuildCl;
+                }
+            }
+        } catch (e) {
+            // Continue to next path
+        }
+    }
+
+    cachedBuildCl = FALLBACK_BUILD_CL;
+    return cachedBuildCl;
+}
+
+/**
  * Get the X-Client-Version value for API requests.
  * Priority: ANTIGRAVITY_CLIENT_VERSION env var > product.json "version" > hardcoded fallback
  * @returns {string} Version string (e.g. "1.110.0")
@@ -138,8 +208,11 @@ export function getClientVersion() {
         return cachedClientVersion;
     }
 
+    // Antigravity 2.x packages app.asar instead of a loose product.json;
+    // if the local Antigravity binary exists, avoid false-alarm warning logs.
+    const hasLocalInstall = getLanguageServerPaths().some(p => existsSync(p));
     cachedClientVersion = FALLBACK_CLIENT_VERSION;
-    logVersionInfo(cachedClientVersion, 'fallback');
+    logVersionInfo(cachedClientVersion, hasLocalInstall ? 'antigravity-2.x' : 'fallback');
     return cachedClientVersion;
 }
 
@@ -154,11 +227,11 @@ function getUserAgentVersionConfig() {
     }
 
     const product = getProductJson();
-    if (product?.ideVersion && isVersionHigher(product.ideVersion, FALLBACK_USER_AGENT_VERSION)) {
+    if (product?.ideVersion && (isVersionHigher(product.ideVersion, FALLBACK_USER_AGENT_VERSION) || product.ideVersion === FALLBACK_USER_AGENT_VERSION)) {
         return { version: product.ideVersion, source: 'product.json' };
     }
 
-    // OS-specific detection (legacy — reads app binary metadata directly)
+    // OS-specific detection (reads app binary metadata directly)
     const os = platform();
     let detectedVersion = null;
     try {
@@ -171,7 +244,7 @@ function getUserAgentVersionConfig() {
         // Silently fail and use fallback
     }
 
-    if (detectedVersion && isVersionHigher(detectedVersion, FALLBACK_USER_AGENT_VERSION)) {
+    if (detectedVersion && (isVersionHigher(detectedVersion, FALLBACK_USER_AGENT_VERSION) || detectedVersion === FALLBACK_USER_AGENT_VERSION)) {
         return { version: detectedVersion, source: 'local' };
     }
 
@@ -179,8 +252,8 @@ function getUserAgentVersionConfig() {
 }
 
 /**
- * Generate a simplified User-Agent string used by the Antigravity binary.
- * Format: "antigravity/version os/arch"
+ * Generate the User-Agent string matching Antigravity 2.x codeassistclient.UserAgent.
+ * Format: "antigravity/<version> (aidev_client; os_type=<goos>; arch=<goarch>; cl=<build_cl>)"
  * @returns {string} The User-Agent string
  */
 export function generateSmartUserAgent() {
@@ -190,9 +263,11 @@ export function generateSmartUserAgent() {
     const os = platform();
     const architecture = process.arch;
 
-    const osName = os === 'darwin' ? 'darwin' : (os === 'win32' ? 'win32' : 'linux');
+    const osName = os === 'darwin' ? 'darwin' : (os === 'win32' ? 'windows' : 'linux');
+    const archName = architecture === 'x64' ? 'amd64' : (architecture === 'ia32' ? '386' : architecture);
+    const buildCl = getBuildCl();
 
-    cachedUserAgent = `antigravity/${version} ${osName}/${architecture}`;
+    cachedUserAgent = `antigravity/${version} (aidev_client; os_type=${osName}; arch=${archName}; cl=${buildCl})`;
     return cachedUserAgent;
 }
 

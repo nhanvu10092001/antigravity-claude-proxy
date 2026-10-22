@@ -15,7 +15,7 @@ import { config } from './config.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 import { forceRefresh } from './auth/token-extractor.js';
-import { REQUEST_BODY_LIMIT } from './constants.js';
+import { REQUEST_BODY_LIMIT, normalizeModelName } from './constants.js';
 import { AccountManager } from './account-manager/index.js';
 import { clearThinkingSignatureCache } from './format/signature-cache.js';
 import { formatDuration } from './utils/helpers.js';
@@ -723,14 +723,28 @@ app.post('/v1/messages', async (req, res) => {
             temperature
         } = req.body;
 
-        // Resolve model mapping if configured
-        let requestedModel = model || 'claude-3-5-sonnet-20241022';
+        // Resolve model mapping and normalize [1m] suffix / built-in aliases (e.g. gemini-4-argon -> gemini-4-argon-high)
+        const rawModel = (model || 'claude-3-5-sonnet-20241022').trim();
+        let requestedModel = normalizeModelName(rawModel);
         const modelMapping = config.modelMapping || {};
-        if (modelMapping[requestedModel] && modelMapping[requestedModel].mapping) {
-            const targetModel = modelMapping[requestedModel].mapping;
-            logger.info(`[Server] Mapping model ${requestedModel} -> ${targetModel}`);
+        let mappedEntry = modelMapping[rawModel] || modelMapping[requestedModel];
+        if (!mappedEntry) {
+            const lowerRequested = requestedModel.toLowerCase();
+            for (const [key, val] of Object.entries(modelMapping)) {
+                if (val && normalizeModelName(key).toLowerCase() === lowerRequested) {
+                    mappedEntry = val;
+                    break;
+                }
+            }
+        }
+        if (mappedEntry?.mapping) {
+            const targetModel = normalizeModelName(mappedEntry.mapping);
+            logger.info(`[Server] Mapping model ${rawModel} -> ${targetModel}`);
             requestedModel = targetModel;
         }
+        const effectiveThinking = (mappedEntry?.thinking === false || mappedEntry?.disableThinking === true)
+            ? { type: 'disabled' }
+            : thinking;
 
         const modelId = requestedModel;
 
@@ -778,7 +792,7 @@ app.post('/v1/messages', async (req, res) => {
             system,
             tools,
             tool_choice,
-            thinking,
+            thinking: effectiveThinking,
             top_p,
             top_k,
             temperature

@@ -20,7 +20,8 @@ import {
     needsThinkingRecovery,
     closeToolLoopForThinking,
     cleanCacheControl,
-    clampGeminiThinkingBudget
+    clampGeminiThinkingBudget,
+    getGeminiThinkingLevel
 } from './thinking-utils.js';
 import { logger } from '../utils/logger.js';
 
@@ -172,8 +173,22 @@ export function convertAnthropicToGoogle(anthropicRequest) {
         googleRequest.generationConfig.stopSequences = stop_sequences;
     }
 
-    // Enable thinking for thinking models (Claude and Gemini 3+)
-    if (isThinking) {
+    // Enable thinking for thinking models (Claude and Gemini 3+), unless explicitly disabled by caller
+    const isThinkingDisabled = thinking === false
+        || thinking?.type === 'disabled'
+        || thinking?.budget_tokens === 0;
+
+    if (isThinking && isThinkingDisabled) {
+        if (isGeminiModel) {
+            googleRequest.generationConfig.thinkingConfig = {
+                includeThoughts: false,
+                thinkingBudget: 0
+            };
+            logger.debug('[RequestConverter] Gemini thinking explicitly disabled (thinkingBudget: 0, includeThoughts: false)');
+        } else {
+            logger.debug('[RequestConverter] Claude thinking explicitly disabled');
+        }
+    } else if (isThinking) {
         if (isClaudeModel) {
             // Claude thinking config
             const thinkingConfig = {
@@ -202,13 +217,23 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             googleRequest.generationConfig.thinkingConfig = thinkingConfig;
         } else if (isGeminiModel) {
             // Gemini thinking config (uses camelCase)
-            // Clamp budget to model-specific max (e.g., Gemini 2.5 Flash max is 24,576)
-            const thinkingConfig = {
-                includeThoughts: true,
-                thinkingBudget: clampGeminiThinkingBudget(modelName, thinking?.budget_tokens)
-            };
-            logger.debug(`[RequestConverter] Gemini thinking enabled with budget: ${thinkingConfig.thinkingBudget}`);
-
+            // Models like Gemini 4 Argon use thinkingLevel ("LOW" | "MEDIUM" | "HIGH") with
+            // thinkingBudget: -1 (mutually exclusive with thinkingBudget in Antigravity 2.x).
+            const thinkingLevel = getGeminiThinkingLevel(modelName);
+            const thinkingConfig = thinkingLevel
+                ? {
+                    includeThoughts: true,
+                    thinkingLevel
+                }
+                : {
+                    includeThoughts: true,
+                    thinkingBudget: clampGeminiThinkingBudget(modelName, thinking?.budget_tokens)
+                };
+            logger.debug(
+                thinkingLevel
+                    ? `[RequestConverter] Gemini thinking enabled with level: ${thinkingLevel}`
+                    : `[RequestConverter] Gemini thinking enabled with budget: ${thinkingConfig.thinkingBudget}`
+            );
 
             googleRequest.generationConfig.thinkingConfig = thinkingConfig;
         }

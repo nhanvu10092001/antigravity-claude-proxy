@@ -25,6 +25,10 @@ import { deriveSessionId } from './session-manager.js';
 // the ANTIGRAVITY_SCRUB_IDENTITY env var, formatted as a comma-separated list of
 // "Term=>Replacement" pairs, e.g. "Nous Research=>the team,Hermes=>the assistant".
 const DEFAULT_IDENTITY_SCRUB = [
+    ["You are a Claude agent, built on Anthropic's Claude Agent SDK.", 'You are an AI coding assistant.'],
+    ["You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.", 'You are an AI coding assistant.'],
+    ["You are Claude Code, Anthropic's official CLI for Claude.", 'You are an AI coding assistant.'],
+    ['Claude Agent SDK', 'the agent SDK'],
     ['Nous Research', 'the assistant team'],
     ['Hermes Agent', 'the assistant'],
     ['Hermes', 'the assistant']

@@ -57,6 +57,24 @@ export function clampGeminiThinkingBudget(modelName, budget) {
     return requestedBudget;
 }
 
+/**
+ * Determine the Gemini ThinkingLevel enum string ("LOW", "MEDIUM", "HIGH")
+ * for models that use thinkingLevel instead of thinkingBudget (e.g. Gemini 4 Argon).
+ * Matches Antigravity 2.x BuildGenerateContentRequest / applyThinkingConfigMutualExclusion.
+ *
+ * @param {string} modelName - The Gemini model name
+ * @returns {'LOW'|'MEDIUM'|'HIGH'|null} ThinkingLevel string or null if model uses thinkingBudget
+ */
+export function getGeminiThinkingLevel(modelName) {
+    const lower = (modelName || '').toLowerCase();
+    if (lower.includes('gemini-4-argon') || /^gemini-4\b/.test(lower)) {
+        if (lower.endsWith('-low')) return 'LOW';
+        if (lower.endsWith('-medium')) return 'MEDIUM';
+        return 'HIGH';
+    }
+    return null;
+}
+
 // ============================================================================
 // Cache Control Cleaning (Issue #189)
 // ============================================================================

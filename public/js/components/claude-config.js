@@ -71,12 +71,12 @@ window.Components.claudeConfig = () => ({
     },
 
     /**
-     * Detect if any Gemini model has [1m] suffix
+     * Detect if any configured model has [1m] suffix
      */
     detectGemini1mSuffix() {
         for (const field of this.geminiModelFields) {
             const val = this.config.env[field];
-            if (val && val.toLowerCase().includes('gemini') && val.includes('[1m]')) {
+            if (val && /\[1m\]/i.test(val)) {
                 return true;
             }
         }
@@ -84,16 +84,15 @@ window.Components.claudeConfig = () => ({
     },
 
     /**
-     * Toggle [1m] suffix for all Gemini models
+     * Toggle [1m] suffix for all configured models (both Gemini and Claude)
      */
     toggleGemini1mSuffix(enabled) {
         for (const field of this.geminiModelFields) {
             const val = this.config.env[field];
-            // Fix: Case-insensitive check for gemini
-            if (val && /gemini/i.test(val)) {
-                if (enabled && !val.includes('[1m]')) {
+            if (val && val.trim()) {
+                if (enabled && !/\[1m\]/i.test(val)) {
                     this.config.env[field] = val.trim() + '[1m]';
-                } else if (!enabled && val.includes('[1m]')) {
+                } else if (!enabled && /\[1m\]/i.test(val)) {
                     this.config.env[field] = val.replace(/\s*\[1m\]$/i, '').trim();
                 }
             }
@@ -110,9 +109,9 @@ window.Components.claudeConfig = () => ({
         if (!this.config.env) this.config.env = {};
 
         let finalModelId = modelId;
-        // If 1M mode is enabled and it's a Gemini model, append the suffix
-        if (this.gemini1mSuffix && modelId.toLowerCase().includes('gemini')) {
-            if (!finalModelId.includes('[1m]')) {
+        // If 1M mode is enabled, append [1m] suffix so Claude Code unlocks 1M context window
+        if (this.gemini1mSuffix && finalModelId) {
+            if (!/\[1m\]/i.test(finalModelId)) {
                 finalModelId = finalModelId.trim() + '[1m]';
             }
         }

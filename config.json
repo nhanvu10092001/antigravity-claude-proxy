@@ -1,0 +1,99 @@
+{
+  "apiKey": "",
+  "webuiPassword": "",
+  "debug": true,
+  "devMode": true,
+  "logLevel": "info",
+  "maxRetries": 5,
+  "retryBaseMs": 1000,
+  "retryMaxMs": 30000,
+  "persistTokenCache": false,
+  "defaultCooldownMs": 10000,
+  "maxWaitBeforeErrorMs": 120000,
+  "maxAccounts": 10,
+  "globalQuotaThreshold": 0,
+  "requestThrottlingEnabled": false,
+  "requestDelayMs": 200,
+  "rateLimitDedupWindowMs": 2000,
+  "maxConsecutiveFailures": 3,
+  "extendedCooldownMs": 60000,
+  "maxCapacityRetries": 5,
+  "switchAccountDelayMs": 5000,
+  "capacityBackoffTiersMs": [
+    5000,
+    10000,
+    20000,
+    30000,
+    60000
+  ],
+  "modelMapping": {
+    "Fable 5 argon": {
+      "mapping": "gemini-4-argon-high"
+    },
+    "Opus 5 - 3.8 flash": {
+      "mapping": "gemini-3.8-flash-tiered"
+    },
+    "claude-opus-4-6-thinking": {
+      "pinned": false
+    },
+    "gemini-3.1-pro-high": {
+      "mapping": "gemini-pro-agent",
+      "pinned": true
+    },
+    "gemini-3.1-flash-image": {
+      "pinned": false
+    },
+    "gemini-3.6-flash-high": {
+      "pinned": false
+    },
+    "gemini-3.6-flash-tiered": {
+      "pinned": true
+    },
+    "claude-haiku-1": {
+      "mapping": "gemini-3.8-flash-tiered"
+    },
+    "claude-haiku-2": {
+      "mapping": "gemini-pro-agent"
+    },
+    "claude-haiku-3": {
+      "mapping": "gemini-3.7-flash-tiered"
+    },
+    "claude-opus-4-6": {
+      "mapping": "claude-opus-4-6-thinking"
+    },
+    "claude-opus-4-7": {
+      "mapping": "claude-opus-4-6-thinking"
+    },
+    "claude-opus-4-8": {
+      "mapping": "claude-opus-4-6-thinking"
+    }
+  },
+  "accountSelection": {
+    "strategy": "hybrid",
+    "healthScore": {
+      "initial": 70,
+      "successReward": 1,
+      "rateLimitPenalty": -10,
+      "failurePenalty": -20,
+      "recoveryPerHour": 10,
+      "minUsable": 50,
+      "maxScore": 100
+    },
+    "tokenBucket": {
+      "maxTokens": 50,
+      "tokensPerMinute": 6,
+      "initialTokens": 50
+    },
+    "quota": {
+      "lowThreshold": 0.1,
+      "criticalThreshold": 0.05,
+      "staleMs": 300000
+    },
+    "weights": {
+      "health": 2,
+      "tokens": 5,
+      "quota": 3,
+      "lru": 0.1
+    }
+  }
+}
