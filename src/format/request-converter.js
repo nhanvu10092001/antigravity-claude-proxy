@@ -52,7 +52,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
     // before any other processing, following the pattern from Antigravity-Manager.
     const messages = cleanCacheControl(anthropicRequest.messages || []);
 
-    const { system, max_tokens, temperature, top_p, top_k, stop_sequences, tools, tool_choice, thinking, response_format } = anthropicRequest;
+    const { system, max_tokens, temperature, top_p, top_k, stop_sequences, tools, tool_choice, thinking, output_config, reasoning_effort, response_format } = anthropicRequest;
     const modelName = anthropicRequest.model || '';
     const modelFamily = getModelFamily(modelName);
     const isClaudeModel = modelFamily === 'claude';
@@ -174,9 +174,23 @@ export function convertAnthropicToGoogle(anthropicRequest) {
     }
 
     // Enable thinking for thinking models (Claude and Gemini 3+), unless explicitly disabled by caller
+    const effectiveEffort = (reasoning_effort || output_config?.effort || thinking?.effort || thinking?.level || '').toString().toLowerCase().trim();
     const isThinkingDisabled = thinking === false
+        || (typeof thinking === 'string' && ['disabled', 'off', 'none', 'false'].includes(thinking.toLowerCase().trim()))
         || thinking?.type === 'disabled'
-        || thinking?.budget_tokens === 0;
+        || thinking?.enabled === false
+        || thinking?.budget_tokens === 0
+        || ['none', 'off', 'disabled'].includes(effectiveEffort);
+
+    const effortBudgetMap = {
+        minimal: 2048,
+        low: 8192,
+        medium: 16000,
+        high: 32000,
+        max: 64000,
+        xhigh: 64000
+    };
+    const requestedBudgetTokens = thinking?.budget_tokens || effortBudgetMap[effectiveEffort];
 
     if (isThinking && isThinkingDisabled) {
         if (isGeminiModel) {
@@ -198,15 +212,15 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             // Cloud Code API requires thinking_budget to actually produce thinking blocks.
             // Without it, include_thoughts alone is ignored and Claude falls back to
             // <thinking> XML tags in text. Default to 32000 when not provided (e.g. adaptive mode).
-            const thinkingBudget = thinking?.budget_tokens || 32000;
+            const thinkingBudget = requestedBudgetTokens || 32000;
             thinkingConfig.thinking_budget = thinkingBudget;
-            logger.debug(`[RequestConverter] Claude thinking enabled with budget: ${thinkingBudget}${!thinking?.budget_tokens ? ' (default)' : ''}`);
+            logger.debug(`[RequestConverter] Claude thinking enabled with budget: ${thinkingBudget}${!requestedBudgetTokens ? ' (default)' : ''}`);
 
             // Validate max_tokens > thinking_budget as required by the API
             const currentMaxTokens = googleRequest.generationConfig.maxOutputTokens;
             if (currentMaxTokens && currentMaxTokens <= thinkingBudget) {
                 const adjustedMaxTokens = thinkingBudget + 8192;
-                if (thinking?.budget_tokens) {
+                if (requestedBudgetTokens) {
                     logger.warn(`[RequestConverter] max_tokens (${currentMaxTokens}) <= thinking_budget (${thinkingBudget}). Adjusting to ${adjustedMaxTokens} to satisfy API requirements`);
                 } else {
                     logger.debug(`[RequestConverter] Adjusting max_tokens to ${adjustedMaxTokens} for default thinking budget`);
@@ -219,7 +233,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             // Gemini thinking config (uses camelCase)
             // Models like Gemini 4 Argon use thinkingLevel ("LOW" | "MEDIUM" | "HIGH") with
             // thinkingBudget: -1 (mutually exclusive with thinkingBudget in Antigravity 2.x).
-            const thinkingLevel = getGeminiThinkingLevel(modelName);
+            const thinkingLevel = getGeminiThinkingLevel(modelName, { thinking, effort: effectiveEffort });
             const thinkingConfig = thinkingLevel
                 ? {
                     includeThoughts: true,
@@ -227,7 +241,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
                 }
                 : {
                     includeThoughts: true,
-                    thinkingBudget: clampGeminiThinkingBudget(modelName, thinking?.budget_tokens)
+                    thinkingBudget: clampGeminiThinkingBudget(modelName, requestedBudgetTokens)
                 };
             logger.debug(
                 thinkingLevel

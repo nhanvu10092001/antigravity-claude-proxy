@@ -60,14 +60,30 @@ export function clampGeminiThinkingBudget(modelName, budget) {
 /**
  * Determine the Gemini ThinkingLevel enum string ("LOW", "MEDIUM", "HIGH")
  * for models that use thinkingLevel instead of thinkingBudget (e.g. Gemini 4 Argon).
- * Matches Antigravity 2.x BuildGenerateContentRequest / applyThinkingConfigMutualExclusion.
+ * Matches Antigravity 2.x BuildGenerateContentRequest / applyThinkingConfigMutualExclusion,
+ * while allowing per-request override via effort or budget_tokens.
  *
  * @param {string} modelName - The Gemini model name
+ * @param {Object} [options] - Optional per-request thinking / effort options
+ * @param {Object} [options.thinking] - Anthropic thinking object from request
+ * @param {string} [options.effort] - Normalized effort string ("low", "medium", "high", etc.)
  * @returns {'LOW'|'MEDIUM'|'HIGH'|null} ThinkingLevel string or null if model uses thinkingBudget
  */
-export function getGeminiThinkingLevel(modelName) {
+export function getGeminiThinkingLevel(modelName, options = {}) {
     const lower = (modelName || '').toLowerCase();
     if (lower.includes('gemini-4-argon') || /^gemini-4\b/.test(lower)) {
+        const effort = (options?.effort || options?.thinking?.effort || options?.thinking?.level || '').toString().toLowerCase().trim();
+        if (effort === 'low' || effort === 'minimal') return 'LOW';
+        if (effort === 'medium') return 'MEDIUM';
+        if (effort === 'high' || effort === 'max' || effort === 'xhigh') return 'HIGH';
+
+        const budget = options?.thinking?.budget_tokens;
+        if (typeof budget === 'number' && budget > 0) {
+            if (budget <= 8192) return 'LOW';
+            if (budget <= 16384) return 'MEDIUM';
+            return 'HIGH';
+        }
+
         if (lower.endsWith('-low')) return 'LOW';
         if (lower.endsWith('-medium')) return 'MEDIUM';
         return 'HIGH';

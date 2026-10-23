@@ -879,13 +879,23 @@ app.post('/v1/messages', async (req, res) => {
             tools,
             tool_choice,
             thinking,
+            output_config,
+            reasoning_effort,
             top_p,
             top_k,
             temperature,
             response_format
         } = req.body;
 
-        const { modelId, effectiveThinking } = await resolveAndValidateModel(model, thinking);
+        // In Claude Code CLI, when thinking is ON it always sends thinking: { type: "adaptive" | "enabled" }.
+        // When thinking is toggled OFF on custom model names (e.g. "Fable 5 argon", "Opus 5 - 3.8 flash"),
+        // Claude Code omits `thinking` (`undefined`) instead of sending `{ type: "disabled" }`.
+        const isClaudeCli = /^claude-cli\//i.test(req.headers['user-agent'] || '');
+        const requestedThinking = (isClaudeCli && thinking === undefined)
+            ? { type: 'disabled' }
+            : thinking;
+
+        const { modelId, effectiveThinking } = await resolveAndValidateModel(model, requestedThinking);
 
         // Validate required fields
         if (!messages || !Array.isArray(messages)) {
@@ -913,6 +923,8 @@ app.post('/v1/messages', async (req, res) => {
             tools,
             tool_choice,
             thinking: effectiveThinking,
+            output_config,
+            reasoning_effort,
             top_p,
             top_k,
             temperature,
