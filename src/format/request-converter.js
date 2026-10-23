@@ -194,11 +194,21 @@ export function convertAnthropicToGoogle(anthropicRequest) {
 
     if (isThinking && isThinkingDisabled) {
         if (isGeminiModel) {
-            googleRequest.generationConfig.thinkingConfig = {
-                includeThoughts: false,
-                thinkingBudget: 0
-            };
-            logger.debug('[RequestConverter] Gemini thinking explicitly disabled (thinkingBudget: 0, includeThoughts: false)');
+            const usesThinkingLevel = getGeminiThinkingLevel(modelName) !== null;
+            googleRequest.generationConfig.thinkingConfig = usesThinkingLevel
+                ? {
+                    includeThoughts: false,
+                    thinkingLevel: 'LOW'
+                }
+                : {
+                    includeThoughts: false,
+                    thinkingBudget: 0
+                };
+            logger.debug(
+                usesThinkingLevel
+                    ? '[RequestConverter] Gemini thinking explicitly disabled (thinkingLevel: LOW, includeThoughts: false)'
+                    : '[RequestConverter] Gemini thinking explicitly disabled (thinkingBudget: 0, includeThoughts: false)'
+            );
         } else {
             logger.debug('[RequestConverter] Claude thinking explicitly disabled');
         }

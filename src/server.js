@@ -703,9 +703,9 @@ async function resolveAndValidateModel(rawModelInput, requestedThinking) {
 
     const modelId = requestedModel;
 
-    // Validate model ID before processing
-    const { account: validationAccount } = accountManager.selectAccount();
-    if (validationAccount) {
+    // Validate model ID before processing (use getAvailableAccounts to avoid consuming a token bucket slot)
+    const validationAccount = accountManager.getAvailableAccounts()[0] || accountManager.getAllAccounts()[0];
+    if (validationAccount && !validationAccount.isInvalid) {
         const token = await accountManager.getTokenForAccount(validationAccount);
         const projectId = validationAccount.subscription?.projectId || null;
         const valid = await isValidModel(modelId, token, projectId);
