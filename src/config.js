@@ -63,6 +63,13 @@ const DEFAULT_CONFIG = {
     // The backend hides newer models from outdated client versions.
     antigravityClientVersion: '',
     antigravityIdeVersion: '',
+    // Langfuse tracing configuration
+    langfuse: {
+        enabled: true,
+        publicKey: 'pk-lf-antigravity-local',
+        secretKey: 'sk-lf-antigravity-local',
+        baseUrl: 'http://localhost:3030'
+    },
     // Account selection strategy configuration
     accountSelection: {
         strategy: 'hybrid',           // 'sticky' | 'round-robin' | 'hybrid'

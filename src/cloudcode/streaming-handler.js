@@ -153,6 +153,10 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
             const token = await accountManager.getTokenForAccount(account);
             const project = await accountManager.getProjectForAccount(account, token);
             const payload = buildCloudCodeRequest(anthropicRequest, project, account.email);
+            if (anthropicRequest._traceContext) {
+                anthropicRequest._traceContext.accountEmail = account.email;
+                anthropicRequest._traceContext.sessionId = payload.request?.sessionId;
+            }
 
             logger.debug(`[CloudCode] Starting stream for model: ${model}`);
 

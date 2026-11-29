@@ -1,0 +1,11 @@
+node_modules
+.git
+.gitignore
+.DS_Store
+*.log
+accounts.json
+settings.json
+server-presets.json
+tests
+docs
+images

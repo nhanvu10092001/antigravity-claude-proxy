@@ -1,0 +1,93 @@
+services:
+  antigravity-postgres:
+    image: postgres:16-alpine
+    container_name: antigravity_langfuse_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-langfuse}
+    volumes:
+      - antigravity_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-langfuse}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - antigravity_net
+
+  antigravity-langfuse:
+    image: ghcr.io/langfuse/langfuse:2
+    container_name: antigravity_langfuse
+    restart: always
+    depends_on:
+      antigravity-postgres:
+        condition: service_healthy
+    ports:
+      - "${LANGFUSE_PORT:-3030}:3000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@antigravity-postgres:5432/${POSTGRES_DB:-langfuse}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:-antigravity-langfuse-secret-key-2026}
+      SALT: ${LANGFUSE_SALT:-antigravity-langfuse-salt-key-2026}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      NEXTAUTH_URL: http://localhost:${LANGFUSE_PORT:-3030}
+      TELEMETRY_ENABLED: "false"
+      # Headless initialization: auto-creates Org, Project, User, and API Keys on first boot
+      LANGFUSE_INIT_ORG_ID: antigravity-org
+      LANGFUSE_INIT_ORG_NAME: Antigravity Organization
+      LANGFUSE_INIT_PROJECT_ID: antigravity-claude-proxy
+      LANGFUSE_INIT_PROJECT_NAME: Antigravity Claude Proxy
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-antigravity-local}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-antigravity-local}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_ADMIN_EMAIL:-admin@antigravity.local}
+      LANGFUSE_INIT_USER_NAME: Admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_ADMIN_PASSWORD:-admin123456}
+      HOSTNAME: "0.0.0.0"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/public/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks:
+      - antigravity_net
+
+  antigravity-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: antigravity-claude-proxy:latest
+    container_name: antigravity_claude_proxy
+    restart: always
+    depends_on:
+      antigravity-langfuse:
+        condition: service_healthy
+    ports:
+      - "${PROXY_PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      HOME: /root
+      ALLOW_DOCKER_HOST_LOOPBACK: "true"
+      LANGFUSE_ENABLED: "true"
+      LANGFUSE_BASEURL: http://antigravity-langfuse:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-antigravity-local}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-antigravity-local}
+      FALLBACK_ANTIGRAVITY_VERSION: ${FALLBACK_ANTIGRAVITY_VERSION:-2.36.0}
+    volumes:
+      - ~/.config/antigravity-proxy:/root/.config/antigravity-proxy
+      - ~/.claude:/root/.claude
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/config >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - antigravity_net
+
+volumes:
+  antigravity_postgres_data:
+
+networks:
+  antigravity_net:
+    driver: bridge

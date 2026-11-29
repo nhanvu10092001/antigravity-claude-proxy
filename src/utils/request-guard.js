@@ -108,13 +108,21 @@ export function isAllowedOrigin(originHeader, hostHeader, allowedOrigins = []) {
 }
 
 /**
- * True when the socket address is loopback (127.0.0.0/8, ::1, ::ffff:127.x).
+ * True when the socket address is loopback (127.0.0.0/8, ::1, ::ffff:127.x)
+ * or a local Docker bridge gateway (172.16.0.0/12, 192.168.65.0/24) when running inside a container.
  */
 export function isLoopbackAddress(address) {
     if (!address) return false;
     const addr = address.startsWith('::ffff:') ? address.slice(7) : address;
     if (addr === '::1') return true;
-    return net.isIPv4(addr) && addr.startsWith('127.');
+    if (net.isIPv4(addr) && addr.startsWith('127.')) return true;
+    if (process.env.ALLOW_DOCKER_HOST_LOOPBACK === 'true' && net.isIPv4(addr)) {
+        const parts = addr.split('.').map(Number);
+        // Docker bridge networks: 172.16.0.0/12, 192.168.65.0/24 (Docker Desktop macOS/Windows)
+        if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+        if (parts[0] === 192 && parts[1] === 168 && parts[2] === 65) return true;
+    }
+    return false;
 }
 
 /**

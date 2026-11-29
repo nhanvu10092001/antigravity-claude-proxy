@@ -41,6 +41,7 @@ import {
 import { formatDuration } from './utils/helpers.js';
 import { logger } from './utils/logger.js';
 import usageStats from './modules/usage-stats.js';
+import { recordLangfuseGeneration, traceAnthropicStream } from './modules/langfuse-tracer.js';
 
 // Parse fallback flag directly from command line args to avoid circular dependency
 const args = process.argv.slice(2);
@@ -980,7 +981,7 @@ app.post('/v1/messages', async (req, res) => {
             ? { type: 'disabled' }
             : thinking;
 
-        const { modelId, effectiveThinking } = await resolveAndValidateModel(model, requestedThinking, { tools, tool_choice });
+        const { rawModel, modelId, effectiveThinking } = await resolveAndValidateModel(model, requestedThinking, { tools, tool_choice });
 
         if (!messages || !Array.isArray(messages)) {
             return res.status(400).json({
@@ -997,6 +998,12 @@ app.post('/v1/messages', async (req, res) => {
             return res.json({});
         }
 
+        const traceContext = {
+            endpoint: req.path || '/v1/messages',
+            rawModel,
+            userAgent: req.headers['user-agent']
+        };
+
         const request = {
             model: modelId,
             messages,
@@ -1012,7 +1019,8 @@ app.post('/v1/messages', async (req, res) => {
             top_k,
             temperature,
             stop_sequences,
-            response_format
+            response_format,
+            _traceContext: traceContext
         };
 
         // Reject unsupported output formats before making a backend request.
@@ -1044,7 +1052,8 @@ app.post('/v1/messages', async (req, res) => {
             let slowStart = false;
 
             try {
-                const generator = sendMessageStream(request, accountManager, FALLBACK_ENABLED, { signal: clientGone.signal });
+                const rawGenerator = sendMessageStream(request, accountManager, FALLBACK_ENABLED, { signal: clientGone.signal });
+                const generator = traceAnthropicStream(rawGenerator, request, traceContext);
                 const firstResult = await firstEvent(res, generator, {
                     graceMs: STREAM_HEADER_GRACE_MS,
                     pingMs: STREAM_PING_INTERVAL_MS,
@@ -1093,10 +1102,29 @@ app.post('/v1/messages', async (req, res) => {
             }
 
         } else {
-            const response = await sendMessage(request, accountManager, FALLBACK_ENABLED);
-            assertGeminiStructuredResponse(request, response);
-            usageStats.track(response?.model || modelId);
-            res.json(response);
+            const started = Date.now();
+            try {
+                const response = await sendMessage(request, accountManager, FALLBACK_ENABLED);
+                assertGeminiStructuredResponse(request, response);
+                usageStats.track(response?.model || modelId);
+                recordLangfuseGeneration({
+                    anthropicRequest: request,
+                    response,
+                    startTimeMs: started,
+                    endTimeMs: Date.now(),
+                    traceContext
+                });
+                res.json(response);
+            } catch (err) {
+                recordLangfuseGeneration({
+                    anthropicRequest: request,
+                    error: err,
+                    startTimeMs: started,
+                    endTimeMs: Date.now(),
+                    traceContext
+                });
+                throw err;
+            }
         }
 
     } catch (error) {
@@ -1205,8 +1233,15 @@ app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
             { tools: anthropicRequest.tools, tool_choice: anthropicRequest.tool_choice }
         );
 
+        const traceContext = {
+            endpoint: req.path || '/v1/chat/completions',
+            rawModel,
+            userAgent: req.headers['user-agent']
+        };
+
         anthropicRequest.model = modelId;
         anthropicRequest.thinking = effectiveThinking;
+        anthropicRequest._traceContext = traceContext;
 
         const thinkingFormat = resolveThinkingFormat(req, config);
         const includeUsage = Boolean(req.body.stream_options?.include_usage);
@@ -1216,7 +1251,8 @@ app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
 
         if (anthropicRequest.stream) {
             try {
-                const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const rawStream = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const rawGenerator = traceAnthropicStream(rawStream, anthropicRequest, traceContext);
                 const firstRaw = await rawGenerator.next();
 
                 usageStats.track(modelId);
@@ -1251,8 +1287,16 @@ app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
                 await handleOpenAIApiError(streamError, res);
             }
         } else {
+            const started = Date.now();
             const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
             usageStats.track(anthropicResponse?.model || modelId);
+            recordLangfuseGeneration({
+                anthropicRequest,
+                response: anthropicResponse,
+                startTimeMs: started,
+                endTimeMs: Date.now(),
+                traceContext
+            });
             const openaiResponse = convertAnthropicToOpenAIChat(anthropicResponse, rawModel, {
                 thinkingFormat,
                 isLegacyFunctions
@@ -1292,14 +1336,22 @@ app.post(['/v1/responses', '/responses'], async (req, res) => {
             { tools: anthropicRequest.tools, tool_choice: anthropicRequest.tool_choice }
         );
 
+        const traceContext = {
+            endpoint: req.path || '/v1/responses',
+            rawModel,
+            userAgent: req.headers['user-agent']
+        };
+
         anthropicRequest.model = modelId;
         anthropicRequest.thinking = effectiveThinking;
+        anthropicRequest._traceContext = traceContext;
 
         logger.info(`[OpenAI API] Responses request for model: ${anthropicRequest.model}, stream: ${!!anthropicRequest.stream}`);
 
         if (anthropicRequest.stream) {
             try {
-                const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const rawStream = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const rawGenerator = traceAnthropicStream(rawStream, anthropicRequest, traceContext);
                 const firstRaw = await rawGenerator.next();
 
                 usageStats.track(modelId);
@@ -1331,8 +1383,16 @@ app.post(['/v1/responses', '/responses'], async (req, res) => {
                 await handleOpenAIApiError(streamError, res);
             }
         } else {
+            const started = Date.now();
             const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
             usageStats.track(anthropicResponse?.model || modelId);
+            recordLangfuseGeneration({
+                anthropicRequest,
+                response: anthropicResponse,
+                startTimeMs: started,
+                endTimeMs: Date.now(),
+                traceContext
+            });
             const openaiResponse = convertAnthropicToOpenAIResponses(anthropicResponse, rawModel, {
                 anthropicRequest,
                 previousResponseId: req.body.previous_response_id
@@ -1371,8 +1431,15 @@ app.post(['/v1/completions', '/completions'], async (req, res) => {
             anthropicRequest.thinking
         );
 
+        const traceContext = {
+            endpoint: req.path || '/v1/completions',
+            rawModel,
+            userAgent: req.headers['user-agent']
+        };
+
         anthropicRequest.model = modelId;
         anthropicRequest.thinking = effectiveThinking;
+        anthropicRequest._traceContext = traceContext;
 
         const includeUsage = Boolean(req.body.stream_options?.include_usage);
 
@@ -1380,7 +1447,8 @@ app.post(['/v1/completions', '/completions'], async (req, res) => {
 
         if (anthropicRequest.stream) {
             try {
-                const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const rawStream = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
+                const rawGenerator = traceAnthropicStream(rawStream, anthropicRequest, traceContext);
                 const firstRaw = await rawGenerator.next();
 
                 usageStats.track(modelId);
@@ -1411,8 +1479,16 @@ app.post(['/v1/completions', '/completions'], async (req, res) => {
                 await handleOpenAIApiError(streamError, res);
             }
         } else {
+            const started = Date.now();
             const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
             usageStats.track(anthropicResponse?.model || modelId);
+            recordLangfuseGeneration({
+                anthropicRequest,
+                response: anthropicResponse,
+                startTimeMs: started,
+                endTimeMs: Date.now(),
+                traceContext
+            });
             const openaiResponse = convertAnthropicToOpenAICompletions(anthropicResponse, rawModel);
             res.json(openaiResponse);
         }
