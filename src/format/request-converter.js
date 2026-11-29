@@ -23,7 +23,45 @@ import {
     clampGeminiThinkingBudget,
     getGeminiThinkingLevel
 } from './thinking-utils.js';
+import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
+import { geminiOutputSchema } from './structured-output.js';
+import { isWebSearchTool, usesGoogleSearchGrounding } from './web-search.js';
+import { restoreTrailingTextSignatures } from './signature-cache.js';
+
+// Gemini accepts at most 5 stop sequences in generationConfig.stopSequences.
+const MAX_STOP_SEQUENCES = 5;
+
+/**
+ * Merge client stop_sequences with configured extraStopSequences.
+ * Client entries come first; empty strings and duplicates are removed;
+ * the merged list is capped at MAX_STOP_SEQUENCES.
+ *
+ * @param {Array<string>} [clientStops] - Client-supplied stop_sequences
+ * @param {Array<string>} [extraStops] - Configured extraStopSequences
+ * @returns {Array<string>} Effective stop sequences
+ */
+function mergeStopSequences(clientStops, extraStops) {
+    const merged = [];
+    const seen = new Set();
+
+    for (const list of [clientStops, extraStops]) {
+        if (!Array.isArray(list)) continue;
+        for (const seq of list) {
+            if (typeof seq !== 'string' || seq.length === 0 || seen.has(seq)) continue;
+            seen.add(seq);
+            merged.push(seq);
+        }
+    }
+
+    if (merged.length > MAX_STOP_SEQUENCES) {
+        const dropped = merged.slice(MAX_STOP_SEQUENCES);
+        logger.warn(`[RequestConverter] Capping stopSequences at ${MAX_STOP_SEQUENCES}, dropping ${dropped.length} sequence(s): ${JSON.stringify(dropped)}`);
+        return merged.slice(0, MAX_STOP_SEQUENCES);
+    }
+
+    return merged;
+}
 
 // Claude Code injects a billing pseudo-header as a system prompt block, e.g.
 // "x-anthropic-billing-header: cc_version=2.1.274.834; cc_entrypoint=sdk-cli;".
@@ -50,7 +88,8 @@ export function convertAnthropicToGoogle(anthropicRequest) {
     // Claude Code CLI sends cache_control on various content blocks, but Cloud Code API
     // rejects them with "Extra inputs are not permitted". Clean them proactively here
     // before any other processing, following the pattern from Antigravity-Manager.
-    const messages = cleanCacheControl(anthropicRequest.messages || []);
+    const requestMessages = anthropicRequest.messages || [];
+    const messages = cleanCacheControl(requestMessages);
 
     const { system, max_tokens, temperature, top_p, top_k, stop_sequences, tools, tool_choice, thinking, output_config, reasoning_effort, response_format } = anthropicRequest;
     const modelName = anthropicRequest.model || '';
@@ -64,7 +103,6 @@ export function convertAnthropicToGoogle(anthropicRequest) {
         generationConfig: {}
     };
 
-    // Handle system instruction
     if (system) {
         let systemParts = [];
         if (typeof system === 'string') {
@@ -104,11 +142,17 @@ export function convertAnthropicToGoogle(anthropicRequest) {
 
     // Apply thinking recovery for Gemini thinking models when needed
     // Gemini needs recovery for tool loops/interrupted tools (stripped thinking)
-    let processedMessages = messages;
+    const restoredMessages = isGeminiModel
+        ? restoreTrailingTextSignatures(messages, modelName, system, requestMessages)
+        : messages;
+    if (restoredMessages !== messages) {
+        logger.debug('[RequestConverter] Restored trailing Gemini text signature(s) on replayed assistant turns');
+    }
+    let processedMessages = restoredMessages;
 
-    if (isGeminiModel && isThinking && needsThinkingRecovery(messages)) {
+    if (isGeminiModel && isThinking && needsThinkingRecovery(restoredMessages)) {
         logger.debug('[RequestConverter] Applying thinking recovery for Gemini');
-        processedMessages = closeToolLoopForThinking(messages, 'gemini');
+        processedMessages = closeToolLoopForThinking(restoredMessages, 'gemini');
     }
 
     // For Claude: apply recovery for cross-model (Gemini→Claude) or unsigned thinking blocks
@@ -127,7 +171,6 @@ export function convertAnthropicToGoogle(anthropicRequest) {
         if ((msg.role === 'assistant' || msg.role === 'model') && Array.isArray(msgContent)) {
             // First, try to restore signatures for unsigned thinking blocks from cache
             msgContent = restoreThinkingSignatures(msgContent);
-            // Remove trailing unsigned thinking blocks
             msgContent = removeTrailingThinkingBlocks(msgContent);
             // Reorder: thinking first, then text, then tool_use
             msgContent = reorderAssistantContent(msgContent);
@@ -156,6 +199,12 @@ export function convertAnthropicToGoogle(anthropicRequest) {
         googleRequest.contents = filterUnsignedThinkingBlocks(googleRequest.contents);
     }
 
+    const outputSchema = geminiOutputSchema(anthropicRequest);
+    if (outputSchema) {
+        googleRequest.generationConfig.responseMimeType = 'application/json';
+        googleRequest.generationConfig.responseSchema = outputSchema;
+    }
+
     // Generation config
     if (max_tokens) {
         googleRequest.generationConfig.maxOutputTokens = max_tokens;
@@ -169,8 +218,9 @@ export function convertAnthropicToGoogle(anthropicRequest) {
     if (top_k !== undefined) {
         googleRequest.generationConfig.topK = top_k;
     }
-    if (stop_sequences && stop_sequences.length > 0) {
-        googleRequest.generationConfig.stopSequences = stop_sequences;
+    const effectiveStopSequences = mergeStopSequences(stop_sequences, config.extraStopSequences);
+    if (effectiveStopSequences.length > 0) {
+        googleRequest.generationConfig.stopSequences = effectiveStopSequences;
     }
 
     // Enable thinking for thinking models (Claude and Gemini 3+), unless explicitly disabled by caller
@@ -241,23 +291,36 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             googleRequest.generationConfig.thinkingConfig = thinkingConfig;
         } else if (isGeminiModel) {
             // Gemini thinking config (uses camelCase)
-            // Models like Gemini 4 Argon use thinkingLevel ("LOW" | "MEDIUM" | "HIGH") with
-            // thinkingBudget: -1 (mutually exclusive with thinkingBudget in Antigravity 2.x).
+            // Models like Gemini 4 Argon use thinkingLevel ("LOW" | "MEDIUM" | "HIGH")
+            // (mutually exclusive with thinkingBudget in Antigravity 2.x).
             const thinkingLevel = getGeminiThinkingLevel(modelName, { thinking, effort: effectiveEffort });
-            const thinkingConfig = thinkingLevel
-                ? {
+            let thinkingConfig;
+            if (thinkingLevel) {
+                thinkingConfig = {
                     includeThoughts: true,
                     thinkingLevel
-                }
-                : {
-                    includeThoughts: true,
-                    thinkingBudget: clampGeminiThinkingBudget(modelName, requestedBudgetTokens)
                 };
-            logger.debug(
-                thinkingLevel
-                    ? `[RequestConverter] Gemini thinking enabled with level: ${thinkingLevel}`
-                    : `[RequestConverter] Gemini thinking enabled with budget: ${thinkingConfig.thinkingBudget}`
-            );
+                logger.debug(`[RequestConverter] Gemini thinking enabled with level: ${thinkingLevel}`);
+            } else {
+                // For callers that did not explicitly request thinking and asked for small max_tokens,
+                // use minimal thinking budget (32) and reserve output headroom so thinking doesn't
+                // consume the entire maxOutputTokens budget and return empty text.
+                const requestedBudget = requestedBudgetTokens
+                    ? clampGeminiThinkingBudget(modelName, requestedBudgetTokens)
+                    : (max_tokens && max_tokens <= 1024 ? 32 : clampGeminiThinkingBudget(modelName, undefined));
+                thinkingConfig = {
+                    includeThoughts: Boolean(thinking?.type === 'enabled' || requestedBudgetTokens || !max_tokens || max_tokens > 256),
+                    thinkingBudget: requestedBudget
+                };
+                logger.debug(`[RequestConverter] Gemini thinking enabled with budget: ${thinkingConfig.thinkingBudget}`);
+
+                const currentMaxTokens = googleRequest.generationConfig.maxOutputTokens;
+                if (currentMaxTokens && currentMaxTokens <= thinkingConfig.thinkingBudget) {
+                    const adjustedMaxTokens = Math.min(thinkingConfig.thinkingBudget + Math.max(currentMaxTokens, 8192), GEMINI_MAX_OUTPUT_TOKENS);
+                    logger.debug(`[RequestConverter] Adjusting Gemini maxOutputTokens from ${currentMaxTokens} to ${adjustedMaxTokens} to exceed thinkingBudget (${thinkingConfig.thinkingBudget})`);
+                    googleRequest.generationConfig.maxOutputTokens = adjustedMaxTokens;
+                }
+            }
 
             googleRequest.generationConfig.thinkingConfig = thinkingConfig;
         }
@@ -265,72 +328,106 @@ export function convertAnthropicToGoogle(anthropicRequest) {
 
     // Convert tools to Google format
     if (tools && tools.length > 0) {
-        const functionDeclarations = tools.map((tool, idx) => {
-            // Extract name from various possible locations
-            const name = tool.name || tool.function?.name || tool.custom?.name || `tool-${idx}`;
+        const webSearchTools = tools.filter(isWebSearchTool);
+        const clientTools = tools.filter(tool => !isWebSearchTool(tool));
+        const choice = anthropicRequest.tool_choice;
+        const choiceType = typeof choice === 'string' ? choice : choice?.type;
+        const targetToolName = choice?.name || choice?.function?.name;
 
-            // Extract description from various possible locations
-            const description = tool.description || tool.function?.description || tool.custom?.description || '';
+        if (usesGoogleSearchGrounding(tools, choice)) {
+            // Map Anthropic server-side web_search tool (e.g. web_search_20250305)
+            // to Google Search grounding. Cloud Code rejects mixing googleSearch
+            // with functionDeclarations, so only enable it when no client tools
+            // are present or when tool_choice explicitly forces web_search.
+            googleRequest.tools = [{ googleSearch: {} }];
 
-            // Extract schema from various possible locations
-            const schema = tool.input_schema
-                || tool.function?.input_schema
-                || tool.function?.parameters
-                || tool.custom?.input_schema
-                || tool.parameters
-                || { type: 'object' };
-
-            // Sanitize schema for general compatibility
-            let parameters = sanitizeSchema(schema);
-
-            // Apply Google-format cleaning for ALL models since they all go through
-            // Cloud Code API which validates schemas using Google's protobuf format.
-            // This fixes issue #82: /compact command fails with schema transformation error
-            // "Proto field is not repeating, cannot start list" for Claude models.
-            parameters = cleanSchema(parameters);
-
-            return {
-                name: String(name).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
-                description: description,
-                parameters
-            };
-        });
-
-        googleRequest.tools = [{ functionDeclarations }];
-        logger.debug(`[RequestConverter] Tools: ${JSON.stringify(googleRequest.tools).substring(0, 300)}`);
-
-        // Configure functionCallingConfig based on tool_choice (or default to VALIDATED for Claude)
-        const choiceType = typeof tool_choice === 'string' ? tool_choice : tool_choice?.type;
-        const targetToolName = tool_choice?.name || tool_choice?.function?.name;
-
-        if (choiceType === 'none') {
-            googleRequest.toolConfig = {
-                functionCallingConfig: {
-                    mode: 'NONE'
+            const wsTool = webSearchTools[0];
+            const domainHints = [];
+            if (Array.isArray(wsTool.allowed_domains) && wsTool.allowed_domains.length > 0) {
+                domainHints.push(`Restrict web search results to these domains: ${wsTool.allowed_domains.join(', ')}.`);
+            }
+            if (Array.isArray(wsTool.blocked_domains) && wsTool.blocked_domains.length > 0) {
+                domainHints.push(`Exclude these domains from web search results: ${wsTool.blocked_domains.join(', ')}.`);
+            }
+            if (domainHints.length > 0) {
+                const hintText = domainHints.join(' ');
+                if (!googleRequest.systemInstruction) {
+                    googleRequest.systemInstruction = { parts: [{ text: hintText }] };
+                } else {
+                    googleRequest.systemInstruction.parts.push({ text: hintText });
                 }
-            };
-        } else if ((choiceType === 'tool' || choiceType === 'function') && targetToolName) {
-            const sanitizedTarget = String(targetToolName).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-            googleRequest.toolConfig = {
-                functionCallingConfig: {
-                    mode: 'ANY',
-                    allowedFunctionNames: [sanitizedTarget]
+            }
+            logger.debug('[RequestConverter] Mapped Anthropic web_search tool to googleSearch grounding');
+        } else if (clientTools.length > 0) {
+            const functionDeclarations = clientTools.map((tool, idx) => {
+                const name = tool.name || tool.function?.name || tool.custom?.name || `tool-${idx}`;
+
+                const description = tool.description || tool.function?.description || tool.custom?.description || '';
+
+                const schema = tool.input_schema
+                    || tool.function?.input_schema
+                    || tool.function?.parameters
+                    || tool.custom?.input_schema
+                    || tool.parameters
+                    || { type: 'object' };
+
+                // Sanitize schema for general compatibility
+                let parameters = sanitizeSchema(schema);
+
+                // Apply Google-format cleaning for ALL models since they all go through
+                // Cloud Code API which validates schemas using Google's protobuf format.
+                // This fixes issue #82: /compact command fails with schema transformation error
+                // "Proto field is not repeating, cannot start list" for Claude models.
+                parameters = cleanSchema(parameters);
+
+                return {
+                    name: String(name).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64),
+                    description: description,
+                    parameters
+                };
+            });
+
+            googleRequest.tools = [{ functionDeclarations }];
+            logger.debug(`[RequestConverter] Tools: ${JSON.stringify(googleRequest.tools).substring(0, 300)}`);
+
+            // Gemini: preserve Anthropic tool selection semantics.
+            if (isGeminiModel) {
+                const declaredNames = new Set(functionDeclarations.map(d => d.name));
+                let functionCallingConfig;
+                if ((choiceType === 'tool' || choiceType === 'function') && targetToolName) {
+                    const name = String(targetToolName).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+                    if (declaredNames.has(name)) {
+                        functionCallingConfig = { mode: 'ANY', allowedFunctionNames: [name] };
+                    }
+                } else if (choiceType === 'any' || choiceType === 'required') {
+                    functionCallingConfig = { mode: 'ANY' };
+                } else if (choiceType === 'none') {
+                    functionCallingConfig = { mode: 'NONE' };
+                } else if (choiceType === 'auto') {
+                    functionCallingConfig = { mode: 'AUTO' };
                 }
-            };
-        } else if (choiceType === 'any' || choiceType === 'required') {
-            googleRequest.toolConfig = {
-                functionCallingConfig: {
-                    mode: 'ANY'
+                if (functionCallingConfig) {
+                    googleRequest.toolConfig = { functionCallingConfig };
                 }
-            };
-        } else if (isClaudeModel) {
-            // For Claude models, set functionCallingConfig.mode = "VALIDATED"
+            }
+
+            // For Claude models, set functionCallingConfig.mode = "VALIDATED" (or NONE if disabled)
             // This ensures strict parameter validation (matches opencode-antigravity-auth)
-            googleRequest.toolConfig = {
-                functionCallingConfig: {
-                    mode: 'VALIDATED'
+            if (isClaudeModel) {
+                if (choiceType === 'none') {
+                    googleRequest.toolConfig = {
+                        functionCallingConfig: {
+                            mode: 'NONE'
+                        }
+                    };
+                } else {
+                    googleRequest.toolConfig = {
+                        functionCallingConfig: {
+                            mode: 'VALIDATED'
+                        }
+                    };
                 }
-            };
+            }
         }
     }
 

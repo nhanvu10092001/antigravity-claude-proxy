@@ -19,7 +19,7 @@ import {
     BACKOFF_BY_ERROR_TYPE
 } from '../constants.js';
 import { isRateLimitError, isAuthError, isEmptyResponseError, isAccountForbiddenError, AccountForbiddenError } from '../errors.js';
-import { formatDuration, sleep, isNetworkError, throttledFetch } from '../utils/helpers.js';
+import { formatDuration, sleep, isNetworkError, describeNetworkError, throttledFetch } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
 import { parseResetTime } from './rate-limit-parser.js';
 import { buildCloudCodeRequest, buildHeaders } from './request-builder.js';
@@ -47,17 +47,29 @@ import crypto from 'crypto';
  * @param {number} [anthropicRequest.max_tokens] - Maximum tokens to generate
  * @param {Object} [anthropicRequest.thinking] - Thinking configuration
  * @param {import('../account-manager/index.js').default} accountManager - The account manager instance
+ * @param {boolean} [fallbackEnabled] - Try the fallback model when every attempt fails
+ * @param {{ signal?: AbortSignal }} [options] - `signal` cancels the upstream request when the client disconnects
  * @yields {Object} Anthropic-format SSE events (message_start, content_block_start, content_block_delta, etc.)
  * @throws {Error} If max retries exceeded or no accounts available
  */
-export async function* sendMessageStream(anthropicRequest, accountManager, fallbackEnabled = false) {
+export async function* sendMessageStream(anthropicRequest, accountManager, fallbackEnabled = false, { signal } = {}) {
     const model = anthropicRequest.model;
 
     // Retry loop with account failover
     // Ensure we try at least as many times as there are accounts to cycle through everyone
     const maxAttempts = Math.max(MAX_RETRIES, accountManager.getAccountCount() + 1);
 
+    // Set when the latest attempt failed with a network error, so we can report that
+    // instead of a generic "Max retries exceeded" (#384)
+    let lastNetworkError = null;
+
+    // Set once an event has gone to the client. From then on the request can't
+    // be retried: a retry would start a second message in the same response.
+    let emitted = false;
+
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        signal?.throwIfAborted();
+        lastNetworkError = null;
         // Clear any expired rate limits before picking
         accountManager.clearExpiredLimits();
 
@@ -77,7 +89,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
             }
 
             if (accountManager.isAllRateLimited(model)) {
-                const minWaitMs = accountManager.getMinWaitTimeMs(model);
+                const minWaitMs = Math.max(accountManager.getMinWaitTimeMs(model), 1000);
                 const resetTime = new Date(Date.now() + minWaitMs).toISOString();
 
                 // If wait time is too long (> 2 minutes), try fallback first, then throw error
@@ -88,7 +100,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                         if (fallbackModel) {
                             logger.warn(`[CloudCode] All accounts exhausted for ${model} (${formatDuration(minWaitMs)} wait). Attempting fallback to ${fallbackModel} (streaming)`);
                             const fallbackRequest = { ...anthropicRequest, model: fallbackModel };
-                            yield* sendMessageStream(fallbackRequest, accountManager, false);
+                            yield* sendMessageStream(fallbackRequest, accountManager, false, { signal });
                             return;
                         }
                     }
@@ -100,7 +112,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                 // Wait for shortest reset time
                 const accountCount = accountManager.getAccountCount();
                 logger.warn(`[CloudCode] All ${accountCount} account(s) rate-limited. Waiting ${formatDuration(minWaitMs)}...`);
-                await sleep(minWaitMs + 500); // Add 500ms buffer
+                await sleep(minWaitMs + 500, signal); // Add 500ms buffer
                 accountManager.clearExpiredLimits();
 
                 // CRITICAL FIX: Don't count waiting for rate limits as a failed attempt
@@ -119,7 +131,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
         // If strategy returns a wait time without an account, sleep and retry
         if (!account && waitMs > 0) {
             logger.info(`[CloudCode] Waiting ${formatDuration(waitMs)} for account...`);
-            await sleep(waitMs + 500);
+            await sleep(waitMs + 500, signal);
             attempt--; // CRITICAL FIX: Don't count strategy wait as failure
             continue;
         }
@@ -128,7 +140,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
         // This prevents overwhelming the API when using emergency/lastResort fallbacks
         if (account && waitMs > 0) {
             logger.debug(`[CloudCode] Throttling request (${waitMs}ms) - fallback mode active`);
-            await sleep(waitMs);
+            await sleep(waitMs, signal);
         }
 
         if (!account) {
@@ -157,7 +169,8 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                     const response = await throttledFetch(url, {
                         method: 'POST',
                         headers: buildHeaders(token, model, 'text/event-stream', payload.request.sessionId),
-                        body: JSON.stringify(payload)
+                        body: JSON.stringify(payload),
+                        signal
                     });
 
                     if (!response.ok) {
@@ -193,7 +206,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                     // Track failures for progressive backoff escalation (matches opencode-antigravity-auth)
                                     accountManager.incrementConsecutiveFailures(account.email);
                                     logger.info(`[CloudCode] Model capacity exhausted, retry ${capacityRetryCount}/${MAX_CAPACITY_RETRIES} after ${formatDuration(waitMs)}...`);
-                                    await sleep(waitMs);
+                                    await sleep(waitMs, signal);
                                     // Don't increment endpointIndex - retry same endpoint
                                     continue;
                                 }
@@ -209,7 +222,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                             if (resetMs !== null && resetMs < 1000) {
                                 const waitMs = resetMs;
                                 logger.info(`[CloudCode] Short rate limit on ${account.email} (${resetMs}ms), waiting and retrying...`);
-                                await sleep(waitMs);
+                                await sleep(waitMs, signal);
                                 // Don't increment endpointIndex - retry same endpoint
                                 continue;
                             }
@@ -233,13 +246,13 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                 // markRateLimited already increments consecutiveFailures internally
                                 accountManager.markRateLimited(account.email, waitMs, model);
                                 logger.info(`[CloudCode] First rate limit on ${account.email}, quick retry after ${formatDuration(waitMs)}...`);
-                                await sleep(waitMs);
+                                await sleep(waitMs, signal);
                                 // Don't increment endpointIndex - retry same endpoint
                                 continue;
                             } else if (smartBackoffMs > DEFAULT_COOLDOWN_MS) {
                                 // Long-term quota exhaustion (> 10s) - wait SWITCH_ACCOUNT_DELAY_MS then switch
                                 logger.info(`[CloudCode] Quota exhausted for ${account.email} (${formatDuration(smartBackoffMs)}), switching account after ${formatDuration(SWITCH_ACCOUNT_DELAY_MS)} delay...`);
-                                await sleep(SWITCH_ACCOUNT_DELAY_MS);
+                                await sleep(SWITCH_ACCOUNT_DELAY_MS, signal);
                                 accountManager.markRateLimited(account.email, smartBackoffMs, model);
                                 throw new Error(`QUOTA_EXHAUSTED: ${errorText}`);
                             } else {
@@ -248,7 +261,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                 // markRateLimited already increments consecutiveFailures internally
                                 accountManager.markRateLimited(account.email, waitMs, model);
                                 logger.info(`[CloudCode] Rate limit on ${account.email} (attempt ${backoff.attempt}), waiting ${formatDuration(waitMs)}...`);
-                                await sleep(waitMs);
+                                await sleep(waitMs, signal);
                                 // Don't increment endpointIndex - retry same endpoint
                                 continue;
                             }
@@ -264,7 +277,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                 capacityRetryCount++;
                                 accountManager.incrementConsecutiveFailures(account.email);
                                 logger.info(`[CloudCode] ${response.status} Model capacity exhausted, retry ${capacityRetryCount}/${MAX_CAPACITY_RETRIES} after ${formatDuration(waitMs)}...`);
-                                await sleep(waitMs);
+                                await sleep(waitMs, signal);
                                 // Don't increment endpointIndex - retry same endpoint
                                 continue;
                             }
@@ -306,7 +319,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                             logger.warn(`[CloudCode] ${response.status} at ${endpoint}..`);
                         } else if (response.status >= 500) {
                             logger.warn(`[CloudCode] ${response.status} stream error, waiting 1s before retry...`);
-                            await sleep(1000);
+                            await sleep(1000, signal);
                         }
 
                         endpointIndex++;
@@ -318,7 +331,13 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
 
                     for (let emptyRetries = 0; emptyRetries <= MAX_EMPTY_RESPONSE_RETRIES; emptyRetries++) {
                         try {
-                            yield* streamSSEResponse(currentResponse, anthropicRequest.model);
+                            for await (const event of streamSSEResponse(currentResponse, anthropicRequest.model, {
+                                messages: anthropicRequest.messages || [],
+                                system: anthropicRequest.system
+                            })) {
+                                emitted = true;
+                                yield event;
+                            }
                             logger.debug('[CloudCode] Stream completed');
                             // Clear rate limit state on success
                             clearRateLimitState(account.email, model);
@@ -340,13 +359,14 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                             // Exponential backoff: 500ms, 1000ms, 2000ms
                             const backoffMs = 500 * Math.pow(2, emptyRetries);
                             logger.warn(`[CloudCode] Empty response, retry ${emptyRetries + 1}/${MAX_EMPTY_RESPONSE_RETRIES} after ${backoffMs}ms...`);
-                            await sleep(backoffMs);
+                            await sleep(backoffMs, signal);
 
                             // Refetch the response
                             currentResponse = await throttledFetch(url, {
                                 method: 'POST',
                                 headers: buildHeaders(token, model, 'text/event-stream', payload.request.sessionId),
-                                body: JSON.stringify(payload)
+                                body: JSON.stringify(payload),
+                                signal
                             });
 
                             // Handle specific error codes on retry
@@ -375,11 +395,12 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                 // For 5xx errors, continue retrying
                                 if (currentResponse.status >= 500) {
                                     logger.warn(`[CloudCode] Retry got ${currentResponse.status}, will retry...`);
-                                    await sleep(1000);
+                                    await sleep(1000, signal);
                                     currentResponse = await throttledFetch(url, {
                                         method: 'POST',
                                         headers: buildHeaders(token, model, 'text/event-stream'),
-                                        body: JSON.stringify(payload)
+                                        body: JSON.stringify(payload),
+                                        signal
                                     });
                                     if (currentResponse.ok) {
                                         continue;
@@ -392,6 +413,9 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                     }
 
                 } catch (endpointError) {
+                    if (signal?.aborted) throw signal.reason;
+                    // Part of the reply already went out: report the error, don't retry
+                    if (emitted) throw endpointError;
                     if (isRateLimitError(endpointError)) {
                         throw endpointError; // Re-throw to trigger account switch
                     }
@@ -423,6 +447,8 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
             }
 
         } catch (error) {
+            if (signal?.aborted) throw signal.reason;
+            if (emitted) throw error;
             if (isRateLimitError(error)) {
                 // Rate limited - already marked, notify strategy and continue to next account
                 accountManager.notifyRateLimit(account, model);
@@ -467,24 +493,24 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
             }
 
             if (isNetworkError(error)) {
-                accountManager.notifyFailure(account, model);
-
-                // Track network errors for extended cooldown
-                // Note: markRateLimited already increments consecutiveFailures internally
-                const currentFailures = accountManager.getConsecutiveFailures(account.email);
-                if (currentFailures + 1 >= MAX_CONSECUTIVE_FAILURES) {
-                    logger.warn(`[CloudCode] Account ${account.email} has ${currentFailures + 1} consecutive network failures, applying extended cooldown (${formatDuration(EXTENDED_COOLDOWN_MS)})`);
-                    accountManager.markRateLimited(account.email, EXTENDED_COOLDOWN_MS, model);
-                } else {
-                    accountManager.incrementConsecutiveFailures(account.email);
-                    logger.warn(`[CloudCode] Network error for ${account.email} (stream) (${currentFailures + 1}/${MAX_CONSECUTIVE_FAILURES}), trying next account... (${error.message})`);
-                }
-                await sleep(1000);
+                // A timeout, reset or DNS failure says nothing about this account's quota,
+                // so don't rate-limit the account or lower its health score. Counting these
+                // as failures used to put every account on cooldown and report a fake
+                // "quota exhausted" error when the network was the problem (#384).
+                lastNetworkError = error;
+                logger.warn(`[CloudCode] Network error for ${account.email} (stream) (attempt ${attempt + 1}/${maxAttempts}), retrying... (${describeNetworkError(error)})`);
+                await sleep(1000, signal);
                 continue;
             }
 
             throw error;
         }
+    }
+
+    // Every attempt ended in a network error: say so. Another model goes to the same
+    // Google servers, so falling back wouldn't help.
+    if (lastNetworkError) {
+        throw new Error(`Network error: could not reach Google Cloud Code (${describeNetworkError(lastNetworkError)}). Check your internet connection or proxy settings.`);
     }
 
     // All retries exhausted - try fallback model if enabled
@@ -493,7 +519,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
         if (fallbackModel) {
             logger.warn(`[CloudCode] All retries exhausted for ${model}. Attempting fallback to ${fallbackModel} (streaming)`);
             const fallbackRequest = { ...anthropicRequest, model: fallbackModel };
-            yield* sendMessageStream(fallbackRequest, accountManager, false);
+            yield* sendMessageStream(fallbackRequest, accountManager, false, { signal });
             return;
         }
     }

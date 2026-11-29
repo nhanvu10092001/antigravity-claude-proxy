@@ -88,7 +88,6 @@ window.translations.zh = {
     toggleVisibility: "切换可见性",
     noModels: "未检测到模型",
     modelMappingHint: "服务端模型路由功能。Claude Code 用户请使用 'Claude CLI' 标签页以便捷配置。",
-    modelMapping: "映射 (目标模型 ID)",
     // Settings - Claude
     proxyConnection: "代理连接",
     modelSelection: "模型选择",
@@ -179,7 +178,6 @@ window.translations.zh = {
     requestVolume: "请求量",
     filter: "筛选",
     all: "全选",
-    none: "清空",
     noDataTracked: "暂无追踪数据",
     selectFamilies: "选择要显示的系列",
     selectModels: "选择要显示的模型",
@@ -471,4 +469,18 @@ window.translations.zh = {
     weightLru: "LRU 权重",
     // 模型下拉菜单
     clearSelection: "清除选择",
+    // Usage limits panel (#390)
+    usageLimits: "使用限额",
+    usageLimitsDesc: "每个账号的 5 小时和每周窗口",
+    limitUpdatedAt: "更新于 {time}",
+    limitLoadFailed: "无法加载使用限额。",
+    limitRetry: "重试",
+    noLimitData: "暂无使用限额数据。",
+    limitFiveHour: "5 小时",
+    limitWeekly: "每周",
+    limitNotReported: "未报告限额",
+    limitAccountDisabled: "已禁用",
+    limitAccountInvalid: "需要处理",
+    timeD: "天",
+    limitAccountError: "加载失败",
 };

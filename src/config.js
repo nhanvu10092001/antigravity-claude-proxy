@@ -54,6 +54,15 @@ const DEFAULT_CONFIG = {
     capacityBackoffTiersMs: [5000, 10000, 20000, 30000, 60000], // Progressive backoff tiers for capacity exhaustion
     modelMapping: {},
     openaiThinkingFormat: 'reasoning_content', // 'reasoning_content' | 'think_tags' | 'both' | 'none'
+    // How often the proxy reloads each account's model list (ms), so models
+    // only some tiers offer go to accounts that have them. 0 = only at startup.
+    modelCatalogRefreshMs: 1800000, // 30 minutes
+    extraStopSequences: [], // Additional stop sequences appended to every request (capped at 5 total with client stop_sequences)
+    // Antigravity client version sent to Cloud Code (X-Client-Version / User-Agent).
+    // Empty = auto-detect from local Antigravity install, then hardcoded fallback.
+    // The backend hides newer models from outdated client versions.
+    antigravityClientVersion: '',
+    antigravityIdeVersion: '',
     // Account selection strategy configuration
     accountSelection: {
         strategy: 'hybrid',           // 'sticky' | 'round-robin' | 'hybrid'
@@ -96,7 +105,7 @@ if (!fs.existsSync(CONFIG_DIR)) {
     try {
         fs.mkdirSync(CONFIG_DIR, { recursive: true });
     } catch (err) {
-        // Ignore
+        logger.warn(`[Config] Could not create config directory ${CONFIG_DIR}: ${err.message}`);
     }
 }
 

@@ -48,7 +48,7 @@ document.addEventListener('alpine:init', () => {
                     saved.placeholderMode = false;
                     localStorage.setItem('antigravity_settings', JSON.stringify(saved));
                 }
-            } catch (e) { /* ignore parse errors */ }
+            } catch { /* ignore parse errors */ }
 
             // Restore from cache first for instant render
             this.loadFromCache();
@@ -188,7 +188,7 @@ document.addEventListener('alpine:init', () => {
                         if (data.config) {
                             this.devMode = !!data.config.devMode;
                         }
-                    } catch (e) { /* ignore parse errors */ }
+                    } catch { /* ignore parse errors */ }
                 } else {
                     this.connectionStatus = 'disconnected';
                 }

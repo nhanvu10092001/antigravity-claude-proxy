@@ -5,7 +5,8 @@
  * Accumulates all parts and returns a single response.
  */
 
-import { convertGoogleToAnthropic } from '../format/index.js';
+import { convertGoogleToAnthropic, mergeGroundingMetadata, resolveGroundingMetadataUrls } from '../format/index.js';
+import { MIN_SIGNATURE_LENGTH } from '../constants.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -15,13 +16,15 @@ import { logger } from '../utils/logger.js';
  * @param {string} originalModel - The original model name
  * @returns {Promise<Object>} Anthropic-format response object
  */
-export async function parseThinkingSSEResponse(response, originalModel) {
+export async function parseThinkingSSEResponse(response, originalModel, requestContext = {}) {
     let accumulatedThinkingText = '';
     let accumulatedThinkingSignature = '';
     let accumulatedText = '';
+    let trailingTextSignature = '';
     const finalParts = [];
     let usageMetadata = {};
     let finishReason = 'STOP';
+    let groundingMetadata = null;
 
     const flushThinking = () => {
         if (accumulatedThinkingText) {
@@ -72,6 +75,9 @@ export async function parseThinkingSSEResponse(response, originalModel) {
                 if (firstCandidate.finishReason) {
                     finishReason = firstCandidate.finishReason;
                 }
+                if (firstCandidate.groundingMetadata) {
+                    groundingMetadata = mergeGroundingMetadata(groundingMetadata, firstCandidate.groundingMetadata);
+                }
 
                 const parts = firstCandidate.content?.parts || [];
                 for (const part of parts) {
@@ -86,6 +92,9 @@ export async function parseThinkingSSEResponse(response, originalModel) {
                         flushText();
                         finalParts.push(part);
                     } else if (part.text !== undefined) {
+                        if (part.thoughtSignature && part.thoughtSignature.length >= MIN_SIGNATURE_LENGTH) {
+                            trailingTextSignature = part.thoughtSignature;
+                        }
                         if (!part.text) continue;
                         flushThinking();
                         accumulatedText += part.text;
@@ -105,8 +114,17 @@ export async function parseThinkingSSEResponse(response, originalModel) {
     flushThinking();
     flushText();
 
+    if (trailingTextSignature) {
+        const lastTextPart = [...finalParts].reverse().find(part => part.thought !== true && part.text !== undefined);
+        if (lastTextPart) lastTextPart.thoughtSignature = trailingTextSignature;
+    }
+
+    const candidate = { content: { parts: finalParts }, finishReason };
+    if (groundingMetadata) {
+        candidate.groundingMetadata = await resolveGroundingMetadataUrls(groundingMetadata);
+    }
     const accumulatedResponse = {
-        candidates: [{ content: { parts: finalParts }, finishReason }],
+        candidates: [candidate],
         usageMetadata
     };
 
@@ -117,5 +135,5 @@ export async function parseThinkingSSEResponse(response, originalModel) {
         logger.debug('[CloudCode] Thinking signature length:', thinkingPart?.thoughtSignature?.length || 0);
     }
 
-    return convertGoogleToAnthropic(accumulatedResponse, originalModel);
+    return convertGoogleToAnthropic(accumulatedResponse, originalModel, requestContext);
 }

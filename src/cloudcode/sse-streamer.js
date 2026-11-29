@@ -11,9 +11,15 @@ import { EmptyResponseError } from '../errors.js';
 import {
     cacheSignature,
     cacheThinkingSignature,
+    cacheTrailingTextSignature,
     cacheThinkingByText,
     cacheTurnThinkingByToolId
 } from '../format/signature-cache.js';
+import {
+    mergeGroundingMetadata,
+    resolveGroundingMetadataUrls,
+    buildWebSearchBlocks
+} from '../format/response-converter.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -23,7 +29,7 @@ import { logger } from '../utils/logger.js';
  * @param {string} originalModel - The original model name
  * @yields {Object} Anthropic-format SSE events
  */
-export async function* streamSSEResponse(response, originalModel) {
+export async function* streamSSEResponse(response, originalModel, requestContext = {}) {
     const messageId = `msg_${crypto.randomBytes(16).toString('hex')}`;
     let hasEmittedStart = false;
     let blockIndex = 0;
@@ -35,6 +41,9 @@ export async function* streamSSEResponse(response, originalModel) {
     let outputTokens = 0;
     let cacheReadTokens = 0;
     let stopReason = null;
+    let trailingTextSignature = '';
+    let accumulatedText = '';
+    let groundingMetadata = null;
 
     const finalizeThinkingBlockCache = () => {
         if (currentThinkingText && currentThinkingSignature && currentThinkingSignature.length >= MIN_SIGNATURE_LENGTH) {
@@ -75,7 +84,11 @@ export async function* streamSSEResponse(response, originalModel) {
                 const usage = innerResponse.usageMetadata;
                 if (usage) {
                     inputTokens = usage.promptTokenCount || inputTokens;
-                    outputTokens = usage.candidatesTokenCount || outputTokens;
+                    // Anthropic semantics: output_tokens covers ALL generated
+                    // tokens, thinking included (thoughtsTokenCount is billed as
+                    // output by the backend). candidatesTokenCount alone silently
+                    // undercounts thinking-heavy responses.
+                    outputTokens = ((usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0)) || outputTokens;
                     cacheReadTokens = usage.cachedContentTokenCount || cacheReadTokens;
                 }
 
@@ -146,10 +159,14 @@ export async function* streamSSEResponse(response, originalModel) {
                         };
 
                     } else if (part.text !== undefined) {
+                        if (part.thoughtSignature && part.thoughtSignature.length >= MIN_SIGNATURE_LENGTH) {
+                            trailingTextSignature = part.thoughtSignature;
+                        }
                         // Skip empty text parts (but preserve whitespace-only chunks for proper spacing)
                         if (part.text === '') {
                             continue;
                         }
+                        accumulatedText += part.text;
 
                         // Handle regular text
                         if (currentBlockType !== 'text') {
@@ -281,6 +298,11 @@ export async function* streamSSEResponse(response, originalModel) {
                     }
                 }
 
+                // Merge progressive Google Search grounding metadata when present
+                if (firstCandidate.groundingMetadata) {
+                    groundingMetadata = mergeGroundingMetadata(groundingMetadata, firstCandidate.groundingMetadata);
+                }
+
                 // Check finish reason (only if not already set by tool_use)
                 if (firstCandidate.finishReason && !stopReason) {
                     if (firstCandidate.finishReason === 'MAX_TOKENS') {
@@ -314,14 +336,64 @@ export async function* streamSSEResponse(response, originalModel) {
                 }
             }
             yield { type: 'content_block_stop', index: blockIndex };
+            blockIndex++;
+            currentBlockType = null;
+        }
+
+        // Emit Anthropic server_tool_use + web_search_tool_result blocks for Google Search grounding
+        if (groundingMetadata) {
+            const resolved = await resolveGroundingMetadataUrls(groundingMetadata);
+            const [serverToolUse, toolResult] = buildWebSearchBlocks(resolved);
+            if (serverToolUse && toolResult) {
+                yield {
+                    type: 'content_block_start',
+                    index: blockIndex,
+                    content_block: {
+                        ...serverToolUse,
+                        input: {}
+                    }
+                };
+                yield {
+                    type: 'content_block_delta',
+                    index: blockIndex,
+                    delta: {
+                        type: 'input_json_delta',
+                        partial_json: JSON.stringify(serverToolUse.input)
+                    }
+                };
+                yield { type: 'content_block_stop', index: blockIndex };
+                blockIndex++;
+
+                yield {
+                    type: 'content_block_start',
+                    index: blockIndex,
+                    content_block: toolResult
+                };
+                yield { type: 'content_block_stop', index: blockIndex };
+                blockIndex++;
+            }
         }
     }
 
     // Emit message_delta and message_stop
+    if (trailingTextSignature) {
+        cacheTrailingTextSignature(originalModel, requestContext, accumulatedText, trailingTextSignature);
+    }
+
+    //
+    // Usage reporting: Google streams usageMetadata progressively; the
+    // early chunks carry an interim promptTokenCount and no
+    // cachedContentTokenCount yet. message_start therefore latches an
+    // inflated input_tokens (the nearly-full prompt minus zero cache) whenever
+    // the request is served mostly from cache. The final usageMetadata is
+    // authoritative, so correct input_tokens here: clients that take the last
+    // non-zero value (or read message_delta.usage.input_tokens) then see the
+    // true uncached input instead of a phantom near-100%-of-prompt figure.
     yield {
         type: 'message_delta',
         delta: { stop_reason: stopReason || 'end_turn', stop_sequence: null },
         usage: {
+            input_tokens: Math.max(0, inputTokens - cacheReadTokens),
             output_tokens: outputTokens,
             cache_read_input_tokens: cacheReadTokens,
             cache_creation_input_tokens: 0

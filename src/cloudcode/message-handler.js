@@ -18,9 +18,9 @@ import {
     BACKOFF_BY_ERROR_TYPE,
     isThinkingModel
 } from '../constants.js';
-import { convertGoogleToAnthropic } from '../format/index.js';
+import { convertGoogleToAnthropic, resolveGroundingMetadataUrls } from '../format/index.js';
 import { isRateLimitError, isAuthError, isAccountForbiddenError, AccountForbiddenError } from '../errors.js';
-import { formatDuration, sleep, isNetworkError, throttledFetch } from '../utils/helpers.js';
+import { formatDuration, sleep, isNetworkError, describeNetworkError, throttledFetch } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
 import { parseResetTime } from './rate-limit-parser.js';
 import { buildCloudCodeRequest, buildHeaders } from './request-builder.js';
@@ -58,7 +58,12 @@ export async function sendMessage(anthropicRequest, accountManager, fallbackEnab
     // Ensure we try at least as many times as there are accounts to cycle through everyone
     const maxAttempts = Math.max(MAX_RETRIES, accountManager.getAccountCount() + 1);
 
+    // Set when the latest attempt failed with a network error, so we can report that
+    // instead of a generic "Max retries exceeded" (#384)
+    let lastNetworkError = null;
+
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        lastNetworkError = null;
         // Clear any expired rate limits before picking
         accountManager.clearExpiredLimits();
 
@@ -78,7 +83,7 @@ export async function sendMessage(anthropicRequest, accountManager, fallbackEnab
             }
 
             if (accountManager.isAllRateLimited(model)) {
-                const minWaitMs = accountManager.getMinWaitTimeMs(model);
+                const minWaitMs = Math.max(accountManager.getMinWaitTimeMs(model), 1000);
                 const resetTime = new Date(Date.now() + minWaitMs).toISOString();
 
                 // If wait time is too long (> 2 minutes), try fallback first, then throw error
@@ -319,7 +324,10 @@ export async function sendMessage(anthropicRequest, accountManager, fallbackEnab
 
                     // For thinking models, parse SSE and accumulate all parts
                     if (isThinking) {
-                        const result = await parseThinkingSSEResponse(response, anthropicRequest.model);
+                        const result = await parseThinkingSSEResponse(response, anthropicRequest.model, {
+                            messages: anthropicRequest.messages || [],
+                            system: anthropicRequest.system
+                        });
                         // Clear rate limit state on success
                         clearRateLimitState(account.email, model);
                         accountManager.notifySuccess(account, model);
@@ -329,10 +337,18 @@ export async function sendMessage(anthropicRequest, accountManager, fallbackEnab
                     // Non-thinking models use regular JSON
                     const data = await response.json();
                     logger.debug('[CloudCode] Response received');
+                    // Resolve grounding redirect URLs if Google Search grounding was used
+                    const firstCand = (data.response || data)?.candidates?.[0];
+                    if (firstCand?.groundingMetadata) {
+                        firstCand.groundingMetadata = await resolveGroundingMetadataUrls(firstCand.groundingMetadata);
+                    }
                     // Clear rate limit state on success
                     clearRateLimitState(account.email, model);
                     accountManager.notifySuccess(account, model);
-                    return convertGoogleToAnthropic(data, anthropicRequest.model);
+                    return convertGoogleToAnthropic(data, anthropicRequest.model, {
+                        messages: anthropicRequest.messages || [],
+                        system: anthropicRequest.system
+                    });
 
                 } catch (endpointError) {
                     if (isRateLimitError(endpointError)) {
@@ -407,24 +423,24 @@ export async function sendMessage(anthropicRequest, accountManager, fallbackEnab
             }
 
             if (isNetworkError(error)) {
-                accountManager.notifyFailure(account, model);
-
-                // Track network errors for extended cooldown
-                // Note: markRateLimited already increments consecutiveFailures internally
-                const currentFailures = accountManager.getConsecutiveFailures(account.email);
-                if (currentFailures + 1 >= MAX_CONSECUTIVE_FAILURES) {
-                    logger.warn(`[CloudCode] Account ${account.email} has ${currentFailures + 1} consecutive network failures, applying extended cooldown (${formatDuration(EXTENDED_COOLDOWN_MS)})`);
-                    accountManager.markRateLimited(account.email, EXTENDED_COOLDOWN_MS, model);
-                } else {
-                    accountManager.incrementConsecutiveFailures(account.email);
-                    logger.warn(`[CloudCode] Network error for ${account.email} (${currentFailures + 1}/${MAX_CONSECUTIVE_FAILURES}), trying next account... (${error.message})`);
-                }
+                // A timeout, reset or DNS failure says nothing about this account's quota,
+                // so don't rate-limit the account or lower its health score. Counting these
+                // as failures used to put every account on cooldown and report a fake
+                // "quota exhausted" error when the network was the problem (#384).
+                lastNetworkError = error;
+                logger.warn(`[CloudCode] Network error for ${account.email} (attempt ${attempt + 1}/${maxAttempts}), retrying... (${describeNetworkError(error)})`);
                 await sleep(1000);
                 continue;
             }
 
             throw error;
         }
+    }
+
+    // Every attempt ended in a network error: say so. Another model goes to the same
+    // Google servers, so falling back wouldn't help.
+    if (lastNetworkError) {
+        throw new Error(`Network error: could not reach Google Cloud Code (${describeNetworkError(lastNetworkError)}). Check your internet connection or proxy settings.`);
     }
 
     // All retries exhausted - try fallback model if enabled

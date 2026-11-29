@@ -8,16 +8,24 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { sendMessage, sendMessageStream, listModels, getModelQuotas, getSubscriptionTier, isValidModel } from './cloudcode/index.js';
+import { sendMessage, sendMessageStream, listModels, getModelQuotas, isValidModel, getAvailableModelIds } from './cloudcode/index.js';
+import { resolveModelAlias } from './cloudcode/model-resolver.js';
+import { createAccountQuotaReporter } from './cloudcode/quota-summary.js';
 import { mountWebUI } from './webui/index.js';
+import { createRequestGuard, isAdminPath, safeEqual, toList } from './utils/request-guard.js';
 import { config } from './config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 import { forceRefresh } from './auth/token-extractor.js';
-import { REQUEST_BODY_LIMIT, normalizeModelName } from './constants.js';
+import { REQUEST_BODY_LIMIT, BUILTIN_MODEL_MAPPINGS, STREAM_HEADER_GRACE_MS, STREAM_PING_INTERVAL_MS, normalizeModelName } from './constants.js';
+import { ClientDisconnectedError } from './errors.js';
+import { firstEvent, writeEvents } from './utils/stream-response.js';
 import { AccountManager } from './account-manager/index.js';
-import { clearThinkingSignatureCache } from './format/signature-cache.js';
+import { refreshAccountQuota, ModelCatalogRefresher } from './account-manager/model-catalog.js';
+import { clearAllSignatureCaches } from './format/signature-cache.js';
+import { geminiOutputSchema, assertGeminiStructuredResponse } from './format/structured-output.js';
+import { routeWebSearchModel } from './format/web-search.js';
 import {
     resolveThinkingFormat,
     convertOpenAIChatToAnthropic,
@@ -56,9 +64,36 @@ app.disable('x-powered-by');
 // Initialize account manager (will be fully initialized on first request or startup)
 export const accountManager = new AccountManager();
 
+// Per-account 5-hour and weekly quota for GET /v1/account-quotas (cached 60 s per account)
+const accountQuotaReporter = createAccountQuotaReporter({ accountManager });
+
+// /v1/account-quotas lists account emails. With an API key set, the /v1 key
+// check protects it. Without one, the /v1 API is open to every machine and web
+// page, so the endpoint gets the same protection as /account-limits instead:
+// the request guard, then the WebUI password when one is set.
+const accountQuotasGuard = createRequestGuard({ getConfig: () => config, logger, isProtected: () => true });
+function guardAccountQuotasWithoutApiKey(req, res, next) {
+    if (config.apiKey) return next();
+    accountQuotasGuard(req, res, () => {
+        const password = config.webuiPassword;
+        const provided = req.headers['x-webui-password'] || req.query?.password;
+        if (password && !safeEqual(String(provided ?? ''), password)) {
+            return res.status(401).json({
+                status: 'error',
+                error: 'Unauthorized: set an API key, or send the WebUI password'
+            });
+        }
+        next();
+    });
+}
+
+// Keeps each account's model list (quota.models) filled without the dashboard (#420)
+const modelCatalog = new ModelCatalogRefresher(accountManager, {
+    intervalMs: config.modelCatalogRefreshMs ?? 30 * 60 * 1000
+});
+
 // Track initialization status
 let isInitialized = false;
-let initError = null;
 let initPromise = null;
 
 /**
@@ -76,8 +111,9 @@ async function ensureInitialized() {
             isInitialized = true;
             const status = accountManager.getStatus();
             logger.success(`[Server] Account pool initialized: ${status.summary}`);
+            // Load each account's model list in the background (#420)
+            modelCatalog.start();
         } catch (error) {
-            initError = error;
             initPromise = null; // Allow retry on failure
             logger.error('[Server] Failed to initialize account manager:', error.message);
             throw error;
@@ -87,9 +123,41 @@ async function ensureInitialized() {
     return initPromise;
 }
 
+/**
+ * Initialize the account pool at startup (instead of on the first request),
+ * which also starts the background model-list refresh. Never throws.
+ */
+export function warmUp() {
+    ensureInitialized().catch(err => {
+        logger.debug(`[Server] Startup initialization deferred: ${err.message}`);
+    });
+}
+
 // Middleware
-app.use(cors());
+// Block DNS rebinding, cross-origin browser requests and (without a WebUI
+// password) access from other machines on the WebUI and admin endpoints.
+// The /v1 API is not touched by the guard.
+app.use(createRequestGuard({ getConfig: () => config, logger }));
+
+// CORS: the /v1 API stays open as before. The WebUI and admin endpoints only
+// allow origins listed in config.corsOrigins / CORS_ORIGINS; the WebUI is
+// served from this server, so it never needs CORS itself.
+const openCors = cors();
+const adminCors = cors({
+    origin: (origin, callback) => {
+        const allowed = [...toList(config.corsOrigins), ...toList(process.env.CORS_ORIGINS)]
+            .map(o => o.replace(/\/+$/, '').toLowerCase());
+        callback(null, Boolean(origin) && allowed.includes(origin.toLowerCase()));
+    }
+});
+app.use((req, res, next) => (isAdminPath(req.path) ? adminCors : openCors)(req, res, next));
 app.use(express.json({ limit: REQUEST_BODY_LIMIT }));
+// Express 5 leaves req.body undefined when no body was parsed (Express 4 set {}).
+// Keep the old behavior so handlers can destructure req.body safely.
+app.use((req, res, next) => {
+    if (req.body === undefined) req.body = {};
+    next();
+});
 
 // API Key authentication middleware for /v1/* and root OpenAI-compatible alias endpoints
 const API_AUTH_PATHS = ['/v1', '/chat/completions', '/responses', '/completions', '/models'];
@@ -125,7 +193,6 @@ app.use(API_AUTH_PATHS, (req, res, next) => {
     next();
 });
 
-// Setup usage statistics middleware
 usageStats.setupMiddleware(app);
 
 /**
@@ -134,11 +201,9 @@ usageStats.setupMiddleware(app);
  * Using app.use instead of app.post for earlier middleware interception
  */
 app.use((req, res, next) => {
-    // Handle Claude Code event logging requests silently
     if (req.method === 'POST' && req.path === '/api/event_logging/batch') {
         return res.status(200).json({ status: 'ok' });
     }
-    // Handle Claude Code root POST requests silently
     if (req.method === 'POST' && req.path === '/') {
         return res.status(200).json({ status: 'ok' });
     }
@@ -151,12 +216,22 @@ mountWebUI(app, __dirname, accountManager);
 /**
  * Parse error message to extract error type, status code, and user-friendly message
  */
-function parseError(error) {
+export function parseError(error) {
     let errorType = 'api_error';
     let statusCode = 500;
     let errorMessage = error.message;
 
-    if (error.message.includes('401') || error.message.includes('UNAUTHENTICATED')) {
+    if (error.message.startsWith('Network error:')) {
+        // Couldn't reach Google at all (#384). Not a quota problem, so don't say it is.
+        errorType = 'api_error';
+        statusCode = 503;
+    } else if (error.message.startsWith('AUTH_NETWORK_ERROR:')) {
+        // The token refresh before the request couldn't reach Google (#384)
+        errorType = 'api_error';
+        statusCode = 503;
+        const detail = error.message.slice('AUTH_NETWORK_ERROR:'.length).trim();
+        errorMessage = `Network error: could not reach Google to refresh the account token (${detail}). Check your internet connection or proxy settings.`;
+    } else if (error.message.includes('401') || error.message.includes('UNAUTHENTICATED')) {
         errorType = 'authentication_error';
         statusCode = 401;
         errorMessage = 'Authentication failed. Make sure Antigravity is running with a valid token.';
@@ -187,7 +262,6 @@ function parseError(error) {
     } else if (error.message.includes('PERMISSION_DENIED')) {
         errorType = 'permission_error';
         statusCode = 403;
-        errorMessage = errorMessage;
     }
 
     return { errorType, statusCode, errorMessage };
@@ -197,7 +271,6 @@ function parseError(error) {
 app.use((req, res, next) => {
     const start = Date.now();
 
-    // Log response on finish
     res.on('finish', () => {
         const duration = Date.now() - start;
         const status = res.statusCode;
@@ -232,13 +305,13 @@ app.post('/', (req, res) => {
 });
 
 /**
- * Test endpoint - Clear thinking signature cache
+ * Test endpoint - Clear all signature caches (in-memory + persisted store)
  * Used for testing cold cache scenarios in cross-model tests
  */
 app.post('/test/clear-signature-cache', (req, res) => {
-    clearThinkingSignatureCache();
-    logger.debug('[Test] Cleared thinking signature cache');
-    res.json({ success: true, message: 'Thinking signature cache cleared' });
+    clearAllSignatureCaches();
+    logger.debug('[Test] Cleared all signature caches and removed persisted store');
+    res.json({ success: true, message: 'All signature caches cleared' });
 });
 
 /**
@@ -250,14 +323,12 @@ app.get('/health', async (req, res) => {
         await ensureInitialized();
         const start = Date.now();
 
-        // Get high-level status first
         const status = accountManager.getStatus();
         const allAccounts = accountManager.getAllAccounts();
 
         // Fetch quotas for each account in parallel to get detailed model info
         const accountDetails = await Promise.allSettled(
             allAccounts.map(async (account) => {
-                // Check model-specific rate limits
                 const activeModelLimits = Object.entries(account.modelRateLimits || {})
                     .filter(([_, limit]) => limit.isRateLimited && limit.resetTime > Date.now());
                 const isRateLimited = activeModelLimits.length > 0;
@@ -315,7 +386,6 @@ app.get('/health', async (req, res) => {
             })
         );
 
-        // Process results
         const detailedAccounts = accountDetails.map((result, index) => {
             if (result.status === 'fulfilled') {
                 return result.value;
@@ -366,7 +436,6 @@ app.get('/account-limits', async (req, res) => {
         const format = req.query.format || 'json';
         const includeHistory = req.query.includeHistory === 'true';
 
-        // Fetch quotas for each account in parallel
         const results = await Promise.allSettled(
             allAccounts.map(async (account) => {
                 // Skip invalid accounts
@@ -379,61 +448,25 @@ app.get('/account-limits', async (req, res) => {
                     };
                 }
 
-                try {
-                    const token = await accountManager.getTokenForAccount(account);
-
-                    // Fetch subscription tier first to get project ID
-                    const subscription = await getSubscriptionTier(token);
-
-                    // Then fetch quotas with project ID for accurate quota info
-                    const quotas = await getModelQuotas(token, subscription.projectId);
-
-                    // Update account object with fresh data
-                    account.subscription = {
-                        tier: subscription.tier,
-                        projectId: subscription.projectId,
-                        detectedAt: Date.now()
-                    };
-                    account.quota = {
-                        models: quotas,
-                        lastChecked: Date.now()
-                    };
-
-                    // Save updated account data to disk (async, don't wait)
-                    accountManager.saveToDisk().catch(err => {
-                        logger.error('[Server] Failed to save account data:', err);
-                    });
-
+                const r = await refreshAccountQuota(accountManager, account);
+                if (r.status === 'ok') {
                     return {
                         email: account.email,
                         status: 'ok',
                         subscription: account.subscription,
-                        models: quotas
-                    };
-                } catch (error) {
-                    // Detect ToS ban from quota/subscription fetch and mark account invalid
-                    if (error.message?.startsWith('ACCOUNT_BANNED:')) {
-                        accountManager.markInvalid(account.email, 'Account banned — Gemini disabled for Terms of Service violation');
-                        return {
-                            email: account.email,
-                            status: 'banned',
-                            error: 'Account banned — Gemini disabled for Terms of Service violation',
-                            subscription: account.subscription || { tier: 'unknown', projectId: null },
-                            models: {}
-                        };
-                    }
-                    return {
-                        email: account.email,
-                        status: 'error',
-                        error: error.message,
-                        subscription: account.subscription || { tier: 'unknown', projectId: null },
-                        models: {}
+                        models: r.quotas
                     };
                 }
+                return {
+                    email: account.email,
+                    status: r.status,
+                    error: r.error,
+                    subscription: account.subscription || { tier: 'unknown', projectId: null },
+                    models: {}
+                };
             })
         );
 
-        // Process results
         const accountLimits = results.map((result, index) => {
             if (result.status === 'fulfilled') {
                 return result.value;
@@ -457,16 +490,13 @@ app.get('/account-limits', async (req, res) => {
 
         const sortedModels = Array.from(allModelIds).sort();
 
-        // Return ASCII table format
         if (format === 'table') {
             res.setHeader('Content-Type', 'text/plain; charset=utf-8');
 
-            // Build table
             const lines = [];
             const timestamp = new Date().toLocaleString();
             lines.push(`Account Limits (${timestamp})`);
 
-            // Get account status info
             const status = accountManager.getStatus();
             lines.push(`Accounts: ${status.total} total, ${status.available} available, ${status.rateLimited} rate-limited, ${status.invalid} invalid`);
             lines.push('');
@@ -485,7 +515,6 @@ app.get('/account-limits', async (req, res) => {
                 const shortEmail = acc.email.split('@')[0].slice(0, 22);
                 const lastUsed = acc.lastUsed ? new Date(acc.lastUsed).toLocaleString() : 'never';
 
-                // Get status and error from accountLimits
                 const accLimit = accountLimits.find(a => a.email === acc.email);
                 let accStatus;
                 if (acc.isInvalid) {
@@ -507,7 +536,6 @@ app.get('/account-limits', async (req, res) => {
                     }
                 }
 
-                // Get reset time from quota API
                 const claudeModel = sortedModels.find(m => m.includes('claude'));
                 const quota = claudeModel && accLimit?.models?.[claudeModel];
                 const resetTime = quota?.resetTime
@@ -573,13 +601,11 @@ app.get('/account-limits', async (req, res) => {
             return res.send(lines.join('\n'));
         }
 
-        // Get account metadata from AccountManager
         const accountStatus = accountManager.getStatus();
         const accountMetadataMap = new Map(
             accountStatus.accounts.map(a => [a.email, a])
         );
 
-        // Build response data
         const responseData = {
             timestamp: new Date().toLocaleString(),
             totalAccounts: allAccounts.length,
@@ -666,14 +692,16 @@ app.post('/refresh-token', async (req, res) => {
 });
 
 /**
- * Resolve model mapping, validate against Antigravity's supported models,
- * and perform optimistic rate-limit reset if all accounts are rate-limited.
+ * Resolve model mapping, client aliases, web search grounding routing,
+ * validate against Antigravity's supported models, and perform optimistic
+ * rate-limit reset if all accounts are rate-limited.
  *
  * @param {string} rawModelInput - Raw model string from client request
  * @param {Object|boolean|undefined} requestedThinking - Thinking configuration
+ * @param {Object} [options] - Optional tools and tool_choice for web-search routing
  * @returns {Promise<{ rawModel: string, modelId: string, effectiveThinking: Object|boolean|undefined }>}
  */
-async function resolveAndValidateModel(rawModelInput, requestedThinking) {
+async function resolveAndValidateModel(rawModelInput, requestedThinking, options = {}) {
     const rawModel = (rawModelInput || 'claude-3-5-sonnet-20241022').trim();
     let requestedModel = normalizeModelName(rawModel);
     const modelMapping = config.modelMapping || {};
@@ -701,14 +729,44 @@ async function resolveAndValidateModel(rawModelInput, requestedThinking) {
         ? { type: 'disabled' }
         : requestedThinking;
 
-    const modelId = requestedModel;
-
     // Validate model ID before processing (use getAvailableAccounts to avoid consuming a token bucket slot)
     const validationAccount = accountManager.getAvailableAccounts()[0] || accountManager.getAllAccounts()[0];
+    let validationToken = null;
+    let validationProjectId = null;
+    let availableModels = null;
     if (validationAccount && !validationAccount.isInvalid) {
-        const token = await accountManager.getTokenForAccount(validationAccount);
-        const projectId = validationAccount.subscription?.projectId || null;
-        const valid = await isValidModel(modelId, token, projectId);
+        validationToken = await accountManager.getTokenForAccount(validationAccount);
+        validationProjectId = validationAccount.subscription?.projectId || null;
+        availableModels = await getAvailableModelIds(validationToken, validationProjectId);
+    }
+
+    // Resolve client aliases (claude-sonnet-5, claude-opus-5-5[1m], ...) and
+    // retired ids against the models the account offers right now, falling
+    // back to the static table only when the live list is unavailable.
+    const resolved = resolveModelAlias(requestedModel, availableModels, BUILTIN_MODEL_MAPPINGS);
+    if (resolved.model !== requestedModel) {
+        const how = resolved.source === 'live' ? 'live catalog' : resolved.source === 'static' ? 'built-in table' : 'exact';
+        logger.info(`[Server] Resolved model ${requestedModel} -> ${resolved.model} (${how})`);
+        requestedModel = resolved.model;
+    }
+
+    // Google Search grounding only works on Gemini models: a request that
+    // only asks for a web search (Claude Code's WebSearch tool) runs on a
+    // Gemini model when another model was picked.
+    const searchModel = routeWebSearchModel(requestedModel, { tools: options.tools, tool_choice: options.tool_choice }, availableModels);
+    if (searchModel !== requestedModel) {
+        logger.info(`[Server] Web search request: running on ${searchModel} instead of ${requestedModel}`);
+        requestedModel = searchModel;
+    }
+
+    const modelId = requestedModel;
+
+    if (validationAccount && !validationAccount.isInvalid) {
+        // The validation cache holds one account's model list, and tiers differ:
+        // a model any account offers is valid, and routing then picks an
+        // account that has it (#420).
+        const valid = accountManager.anyAccountOffers(modelId)
+            || await isValidModel(modelId, validationToken, validationProjectId);
 
         if (!valid) {
             throw new Error(`invalid_request_error: Invalid model: ${modelId}. Use /v1/models to see available models.`);
@@ -798,18 +856,9 @@ app.get(['/v1/models/:model', '/models/:model'], async (req, res) => {
             });
         }
 
-        const token = await accountManager.getTokenForAccount(account);
-        const projectId = account.subscription?.projectId || null;
-
-        // Check if mapped in config.modelMapping or valid in Antigravity
-        const normalizedId = normalizeModelName(requestedId);
-        const mappedEntry = config.modelMapping?.[requestedId] || config.modelMapping?.[normalizedId];
-        const targetId = normalizeModelName(
-            (typeof mappedEntry === 'string' ? mappedEntry : mappedEntry?.mapping) || normalizedId
-        );
-
-        const valid = await isValidModel(targetId, token, projectId);
-        if (!valid) {
+        try {
+            await resolveAndValidateModel(requestedId, undefined);
+        } catch {
             return res.status(404).json({
                 type: 'error',
                 error: {
@@ -843,6 +892,42 @@ app.get(['/v1/models/:model', '/models/:model'], async (req, res) => {
 });
 
 /**
+ * Account quotas endpoint - the 5-hour and weekly window of each quota group
+ * for every account. Under /v1, so the API key protects it; with no API key
+ * set, the WebUI request guard protects it. Each account's result is cached
+ * for 60 s; one account's failure does not fail the reply.
+ */
+app.get('/v1/account-quotas', guardAccountQuotasWithoutApiKey, async (req, res) => {
+    try {
+        await ensureInitialized();
+        res.json(await accountQuotaReporter.getAccountQuotas());
+    } catch (error) {
+        logger.error('[API] Error fetching account quotas:', error);
+        res.status(500).json({
+            type: 'error',
+            error: {
+                type: 'api_error',
+                message: error.message
+            }
+        });
+    }
+});
+
+/**
+ * Same data for the WebUI dashboard (#390). Under /api, so the WebUI password and
+ * request guard protect it, and the dashboard works whether or not an API key is set.
+ */
+app.get('/api/account-quotas', async (req, res) => {
+    try {
+        await ensureInitialized();
+        res.json({ status: 'ok', ...(await accountQuotaReporter.getAccountQuotas()) });
+    } catch (error) {
+        logger.error('[WebUI] Error fetching account quotas:', error);
+        res.status(500).json({ status: 'error', error: error.message });
+    }
+});
+
+/**
  * Count tokens endpoint - Anthropic Messages API compatible
  * Uses local tokenization with official tokenizers (@anthropic-ai/tokenizer for Claude, @lenml/tokenizer-gemini for Gemini)
  */
@@ -859,7 +944,6 @@ app.post('/v1/messages/count_tokens', (req, res) => {
 /**
  * Main messages endpoint - Anthropic Messages API compatible
  */
-
 
 /**
  * Anthropic-compatible Messages API
@@ -884,6 +968,7 @@ app.post('/v1/messages', async (req, res) => {
             top_p,
             top_k,
             temperature,
+            stop_sequences,
             response_format
         } = req.body;
 
@@ -895,9 +980,8 @@ app.post('/v1/messages', async (req, res) => {
             ? { type: 'disabled' }
             : thinking;
 
-        const { modelId, effectiveThinking } = await resolveAndValidateModel(model, requestedThinking);
+        const { modelId, effectiveThinking } = await resolveAndValidateModel(model, requestedThinking, { tools, tool_choice });
 
-        // Validate required fields
         if (!messages || !Array.isArray(messages)) {
             return res.status(400).json({
                 type: 'error',
@@ -913,7 +997,6 @@ app.post('/v1/messages', async (req, res) => {
             return res.json({});
         }
 
-        // Build the request object
         const request = {
             model: modelId,
             messages,
@@ -928,9 +1011,12 @@ app.post('/v1/messages', async (req, res) => {
             top_p,
             top_k,
             temperature,
+            stop_sequences,
             response_format
         };
 
+        // Reject unsupported output formats before making a backend request.
+        geminiOutputSchema(request);
         logger.info(`[API] Request for model: ${request.model}, stream: ${!!stream}`);
 
         // Debug: Log message structure to diagnose tool_use/tool_result ordering
@@ -945,42 +1031,39 @@ app.post('/v1/messages', async (req, res) => {
         }
 
         if (stream) {
-            // Handle streaming response
-            // Do NOT flush headers immediately. We need to wait for the first chunk
-            // to ensure we don't send a 200 OK if the upstream fails immediately (e.g. 429/503).
+            // Handle streaming response. Headers wait for the first upstream
+            // event so an immediate failure (429, 503, 400) keeps its HTTP
+            // status; a slow first event gets headers and pings instead (see
+            // utils/stream-response.js).
+            const started = Date.now();
+            const clientGone = new AbortController();
+            const onClose = () => {
+                if (!res.writableFinished) clientGone.abort(new ClientDisconnectedError());
+            };
+            res.on('close', onClose);
+            let slowStart = false;
 
             try {
-                // Initialize the generator
-                const generator = sendMessageStream(request, accountManager, FALLBACK_ENABLED);
-                
-                // BUFFERING STRATEGY:
-                // Pull the first event *before* sending headers. 
-                // If this throws, we can safely send a 4xx/5xx error JSON.
-                const firstResult = await generator.next();
+                const generator = sendMessageStream(request, accountManager, FALLBACK_ENABLED, { signal: clientGone.signal });
+                const firstResult = await firstEvent(res, generator, {
+                    graceMs: STREAM_HEADER_GRACE_MS,
+                    pingMs: STREAM_PING_INTERVAL_MS,
+                    onSlowStart: () => {
+                        slowStart = true;
+                        logger.info(`[API] No upstream event for ${modelId} after ${STREAM_HEADER_GRACE_MS}ms; sending headers and pings`);
+                    }
+                });
+                if (slowStart) logger.info(`[API] First upstream event for ${modelId} after ${Date.now() - started}ms`);
 
-                // If we get here, the stream started successfully.
-                res.status(200);
-                res.setHeader('Content-Type', 'text/event-stream');
-                res.setHeader('Cache-Control', 'no-cache');
-                res.setHeader('Connection', 'keep-alive');
-                res.setHeader('X-Accel-Buffering', 'no');
-                res.flushHeaders();
-
-                // If the generator isn't done, send the first chunk
-                if (!firstResult.done) {
-                    res.write(`event: ${firstResult.value.type}\ndata: ${JSON.stringify(firstResult.value)}\n\n`);
-                    if (res.flush) res.flush();
-                }
-
-                // Continue with the rest of the stream
-                for await (const event of generator) {
-                    res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-                    if (res.flush) res.flush();
-                }
-                
-                res.end();
+                usageStats.track(modelId);
+                await writeEvents(res, generator, firstResult);
 
             } catch (error) {
+                if (clientGone.signal.aborted) {
+                    logger.info(`[API] Client disconnected from ${modelId} stream after ${Date.now() - started}ms; upstream request cancelled`);
+                    return;
+                }
+
                 // If we haven't sent headers yet, we can send a proper error status
                 if (!res.headersSent) {
                     logger.error('[API] Initial stream error:', error);
@@ -995,8 +1078,8 @@ app.post('/v1/messages', async (req, res) => {
                     });
                 }
                 
-                // If headers were already sent (should only happen if error occurs mid-stream),
-                // we have to fallback to SSE error event
+                // Headers already sent: mid-stream error, or an error after a
+                // slow start. Report it as an SSE error event.
                 logger.error('[API] Mid-stream error:', error);
                 const { errorType, errorMessage } = parseError(error);
 
@@ -1005,11 +1088,14 @@ app.post('/v1/messages', async (req, res) => {
                     error: { type: errorType, message: errorMessage }
                 })}\n\n`);
                 res.end();
+            } finally {
+                res.off('close', onClose);
             }
 
         } else {
-            // Handle non-streaming response
             const response = await sendMessage(request, accountManager, FALLBACK_ENABLED);
+            assertGeminiStructuredResponse(request, response);
+            usageStats.track(response?.model || modelId);
             res.json(response);
         }
 
@@ -1027,6 +1113,7 @@ app.post('/v1/messages', async (req, res) => {
                 await forceRefresh();
                 errorMessage = 'Token was expired and has been refreshed. Please retry your request.';
             } catch (refreshError) {
+                logger.warn(`[API] Token refresh failed: ${refreshError.message}`);
                 errorMessage = 'Could not refresh token. Make sure Antigravity is running.';
             }
         }
@@ -1114,7 +1201,8 @@ app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
         const anthropicRequest = convertOpenAIChatToAnthropic(req.body);
         const { rawModel, modelId, effectiveThinking } = await resolveAndValidateModel(
             req.body.model,
-            anthropicRequest.thinking
+            anthropicRequest.thinking,
+            { tools: anthropicRequest.tools, tool_choice: anthropicRequest.tool_choice }
         );
 
         anthropicRequest.model = modelId;
@@ -1130,6 +1218,8 @@ app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
             try {
                 const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
                 const firstRaw = await rawGenerator.next();
+
+                usageStats.track(modelId);
 
                 res.status(200);
                 res.setHeader('Content-Type', 'text/event-stream');
@@ -1162,6 +1252,7 @@ app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
             }
         } else {
             const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
+            usageStats.track(anthropicResponse?.model || modelId);
             const openaiResponse = convertAnthropicToOpenAIChat(anthropicResponse, rawModel, {
                 thinkingFormat,
                 isLegacyFunctions
@@ -1197,7 +1288,8 @@ app.post(['/v1/responses', '/responses'], async (req, res) => {
         const anthropicRequest = convertOpenAIResponsesToAnthropic(req.body);
         const { rawModel, modelId, effectiveThinking } = await resolveAndValidateModel(
             req.body.model,
-            anthropicRequest.thinking
+            anthropicRequest.thinking,
+            { tools: anthropicRequest.tools, tool_choice: anthropicRequest.tool_choice }
         );
 
         anthropicRequest.model = modelId;
@@ -1209,6 +1301,8 @@ app.post(['/v1/responses', '/responses'], async (req, res) => {
             try {
                 const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
                 const firstRaw = await rawGenerator.next();
+
+                usageStats.track(modelId);
 
                 res.status(200);
                 res.setHeader('Content-Type', 'text/event-stream');
@@ -1238,6 +1332,7 @@ app.post(['/v1/responses', '/responses'], async (req, res) => {
             }
         } else {
             const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
+            usageStats.track(anthropicResponse?.model || modelId);
             const openaiResponse = convertAnthropicToOpenAIResponses(anthropicResponse, rawModel, {
                 anthropicRequest,
                 previousResponseId: req.body.previous_response_id
@@ -1288,6 +1383,8 @@ app.post(['/v1/completions', '/completions'], async (req, res) => {
                 const rawGenerator = sendMessageStream(anthropicRequest, accountManager, FALLBACK_ENABLED);
                 const firstRaw = await rawGenerator.next();
 
+                usageStats.track(modelId);
+
                 res.status(200);
                 res.setHeader('Content-Type', 'text/event-stream');
                 res.setHeader('Cache-Control', 'no-cache');
@@ -1315,6 +1412,7 @@ app.post(['/v1/completions', '/completions'], async (req, res) => {
             }
         } else {
             const anthropicResponse = await sendMessage(anthropicRequest, accountManager, FALLBACK_ENABLED);
+            usageStats.track(anthropicResponse?.model || modelId);
             const openaiResponse = convertAnthropicToOpenAICompletions(anthropicResponse, rawModel);
             res.json(openaiResponse);
         }
@@ -1328,8 +1426,7 @@ app.post(['/v1/completions', '/completions'], async (req, res) => {
  */
 usageStats.setupRoutes(app);
 
-app.use('*', (req, res) => {
-    // Log 404s (use originalUrl since wildcard strips req.path)
+app.use((req, res) => {
     if (logger.isDebugEnabled) {
         logger.debug(`[API] 404 Not Found: ${req.method} ${req.originalUrl}`);
     }

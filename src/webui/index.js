@@ -15,8 +15,9 @@
 import path from 'path';
 import express from 'express';
 import { getPublicConfig, saveConfig, config } from '../config.js';
-import { DEFAULT_PORT, ACCOUNT_CONFIG_PATH, MAX_ACCOUNTS, DEFAULT_PRESETS, DEFAULT_SERVER_PRESETS } from '../constants.js';
-import { readClaudeConfig, updateClaudeConfig, replaceClaudeConfig, getClaudeConfigPath, readPresets, savePreset, deletePreset } from '../utils/claude-config.js';
+import { DEFAULT_PORT, ACCOUNT_CONFIG_PATH, MAX_ACCOUNTS, DEFAULT_PRESETS } from '../constants.js';
+import { readClaudeConfig, updateClaudeConfig, replaceClaudeConfig, getClaudeConfigPath, readPresets, savePreset, deletePreset, sanitizeClaudeConfigUpdate, sanitizeClaudeEnv } from '../utils/claude-config.js';
+import { safeEqual, normalizeRequestPath } from '../utils/request-guard.js';
 import { readServerPresets, saveServerPreset, updateServerPreset, deleteServerPreset } from '../utils/server-presets.js';
 import { logger } from '../utils/logger.js';
 import { getAuthorizationUrl, completeOAuthFlow, startCallbackServer } from '../auth/oauth.js';
@@ -117,14 +118,16 @@ function createAuthMiddleware() {
         if (!password) return next();
 
         // Determine if this path should be protected
-        const isApiRoute = req.path.startsWith('/api/');
-        const isAuthUrl = req.path === '/api/auth/url';
-        const isConfigGet = req.path === '/api/config' && req.method === 'GET';
-        const isProtected = (isApiRoute && !isAuthUrl && !isConfigGet) || req.path === '/account-limits' || req.path === '/health';
+        // Compare the path Express routes on (case and a trailing slash don't matter)
+        const reqPath = normalizeRequestPath(req.path);
+        const isApiRoute = reqPath.startsWith('/api/');
+        const isAuthUrl = reqPath === '/api/auth/url';
+        const isConfigGet = reqPath === '/api/config' && req.method === 'GET';
+        const isProtected = (isApiRoute && !isAuthUrl && !isConfigGet) || reqPath === '/account-limits' || reqPath === '/health';
 
         if (isProtected) {
             const providedPassword = req.headers['x-webui-password'] || req.query.password;
-            if (providedPassword !== password) {
+            if (!safeEqual(String(providedPassword ?? ''), password)) {
                 return res.status(401).json({ status: 'error', error: 'Unauthorized: Password required' });
             }
         }
@@ -258,10 +261,6 @@ export function mountWebUI(app, dirname, accountManager) {
 
     // Serve static files from public directory
     app.use(express.static(path.join(dirname, '../public')));
-
-    // ==========================================
-    // Account Management API
-    // ==========================================
 
     /**
      * GET /api/accounts - List all accounts with status
@@ -554,10 +553,6 @@ export function mountWebUI(app, dirname, accountManager) {
         }
     });
 
-    // ==========================================
-    // Configuration API
-    // ==========================================
-
     /**
      * GET /api/config - Get server configuration
      */
@@ -703,10 +698,6 @@ export function mountWebUI(app, dirname, accountManager) {
         }
     });
 
-    // ==========================================
-    // Claude CLI Configuration API
-    // ==========================================
-
     /**
      * GET /api/claude/config - Get Claude CLI configuration
      */
@@ -728,15 +719,23 @@ export function mountWebUI(app, dirname, accountManager) {
      */
     app.post('/api/claude/config', async (req, res) => {
         try {
-            const updates = req.body;
-            if (!updates || typeof updates !== 'object') {
+            const body = req.body;
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
                 return res.status(400).json({ status: 'error', error: 'Invalid config updates' });
+            }
+
+            // Only allow-listed env vars can be changed from the WebUI; hooks,
+            // apiKeyHelper and other keys that run commands are left as they are.
+            const { updates, ignored } = sanitizeClaudeConfigUpdate(body);
+            if (ignored.length > 0) {
+                logger.warn(`[WebUI] Ignored Claude config keys the WebUI may not change: ${ignored.join(', ')}`);
             }
 
             const newConfig = await updateClaudeConfig(updates);
             res.json({
                 status: 'ok',
                 config: newConfig,
+                ignored,
                 message: 'Claude configuration updated'
             });
         } catch (error) {
@@ -789,10 +788,6 @@ export function mountWebUI(app, dirname, accountManager) {
             res.status(500).json({ status: 'error', error: error.message });
         }
     });
-
-    // ==========================================
-    // Claude CLI Mode Toggle API (Proxy/Paid)
-    // ==========================================
 
     /**
      * GET /api/claude/mode - Get current mode (proxy or paid)
@@ -869,10 +864,6 @@ export function mountWebUI(app, dirname, accountManager) {
         }
     });
 
-    // ==========================================
-    // Claude CLI Presets API
-    // ==========================================
-
 
     /**
      * GET /api/claude/presets - Get all saved presets
@@ -899,7 +890,12 @@ export function mountWebUI(app, dirname, accountManager) {
                 return res.status(400).json({ status: 'error', error: 'Config object is required' });
             }
 
-            const presets = await savePreset(name.trim(), presetConfig);
+            const { env: cleanPresetConfig, ignored } = sanitizeClaudeEnv(presetConfig);
+            if (ignored.length > 0) {
+                logger.warn(`[WebUI] Ignored preset keys the WebUI may not set: ${ignored.join(', ')}`);
+            }
+
+            const presets = await savePreset(name.trim(), cleanPresetConfig);
             res.json({ status: 'ok', presets, message: `Preset "${name}" saved` });
         } catch (error) {
             res.status(500).json({ status: 'error', error: error.message });
@@ -922,10 +918,6 @@ export function mountWebUI(app, dirname, accountManager) {
             res.status(500).json({ status: 'error', error: error.message });
         }
     });
-
-    // ==========================================
-    // Server Configuration Presets API
-    // ==========================================
 
     /**
      * GET /api/server/presets - List all server config presets
@@ -1063,10 +1055,6 @@ export function mountWebUI(app, dirname, accountManager) {
         }
     });
 
-    // ==========================================
-    // Logs API
-    // ==========================================
-
     /**
      * GET /api/logs - Get log history
      */
@@ -1108,10 +1096,6 @@ export function mountWebUI(app, dirname, accountManager) {
         });
     });
 
-    // ==========================================
-    // Strategy Health API (Developer Mode)
-    // ==========================================
-
     /**
      * GET /api/strategy/health - Get strategy health data for the inspector panel
      * Only available when devMode is enabled
@@ -1135,10 +1119,6 @@ export function mountWebUI(app, dirname, accountManager) {
             res.status(500).json({ status: 'error', error: error.message });
         }
     });
-
-    // ==========================================
-    // OAuth API
-    // ==========================================
 
     /**
      * GET /api/auth/url - Get OAuth URL to start the flow

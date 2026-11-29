@@ -13,6 +13,7 @@
  *   node src/cli/accounts.js clear    # Remove all accounts
  */
 import '../utils/proxy.js';
+import '../utils/dns-order.js';
 import { createInterface } from 'readline/promises';
 import { stdin, stdout } from 'process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
@@ -50,7 +51,7 @@ function isServerRunning() {
             resolve(false);
         });
 
-        socket.on('error', (err) => {
+        socket.on('error', () => {
             socket.destroy();
             resolve(false); // Port free
         });
@@ -447,6 +448,7 @@ async function verifyAccounts() {
             console.log(`  ✓ ${email} - OK`);
         } catch (error) {
             console.log(`  ✗ ${account.email} - ${error.message}`);
+            process.exitCode = 1;
         }
     }
 }
