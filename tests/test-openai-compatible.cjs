@@ -427,7 +427,7 @@ async function runTests() {
         clearResponseHistoryCache();
 
         const turn1AnthropicReq = convertOpenAIResponsesToAnthropic({
-            model: 'gemini-4-argon-high',
+            model: 'gemini-4-neon-high',
             instructions: 'Be concise.',
             input: 'My secret word is PINEAPPLE.',
             reasoning: { effort: 'high' }
@@ -438,7 +438,7 @@ async function runTests() {
 
         const simulatedTurn1AnthropicRes = {
             id: 'msg_turn1',
-            model: 'gemini-4-argon-high',
+            model: 'gemini-4-neon-high',
             stop_reason: 'end_turn',
             content: [
                 { type: 'thinking', thinking: 'Storing secret word.', signature: 'sig_' + 'X'.repeat(60) },
@@ -449,7 +449,7 @@ async function runTests() {
 
         const turn1OpenAIRes = convertAnthropicToOpenAIResponses(
             simulatedTurn1AnthropicRes,
-            'gemini-4-argon-high',
+            'gemini-4-neon-high',
             { anthropicRequest: turn1AnthropicReq }
         );
 
@@ -462,7 +462,7 @@ async function runTests() {
 
         // Turn 2 using previous_response_id
         const turn2AnthropicReq = convertOpenAIResponsesToAnthropic({
-            model: 'gemini-4-argon-high',
+            model: 'gemini-4-neon-high',
             previous_response_id: 'resp_turn1',
             input: 'What was my secret word?'
         });
@@ -487,7 +487,7 @@ async function runTests() {
         }
 
         const sseEvents = [];
-        for await (const ev of streamOpenAIResponses(mockResponsesStream(), 'gemini-4-argon-high', {
+        for await (const ev of streamOpenAIResponses(mockResponsesStream(), 'gemini-4-neon-high', {
             anthropicRequest: turn2AnthropicReq,
             previousResponseId: 'resp_turn1'
         })) {

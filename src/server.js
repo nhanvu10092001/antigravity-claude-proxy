@@ -973,7 +973,7 @@ app.post('/v1/messages', async (req, res) => {
         } = req.body;
 
         // In Claude Code CLI, when thinking is ON it always sends thinking: { type: "adaptive" | "enabled" }.
-        // When thinking is toggled OFF on custom model names (e.g. "Fable 5 argon", "Opus 5 - 3.8 flash"),
+        // When thinking is toggled OFF on custom model names (e.g. "Fable 5 carbon", "Opus 5 neon"),
         // Claude Code omits `thinking` (`undefined`) instead of sending `{ type: "disabled" }`.
         const isClaudeCli = /^claude-cli\//i.test(req.headers['user-agent'] || '');
         const requestedThinking = (isClaudeCli && thinking === undefined)

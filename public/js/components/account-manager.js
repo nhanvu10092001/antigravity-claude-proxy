@@ -349,8 +349,8 @@ window.Components.accountManager = () => ({
         
         const MODEL_TIERS = [
             { pattern: /\bopus\b/, aliveScore: 100, deadScore: 60 },
-            // Gemini 4 Argon
-            { pattern: /\bgemini-4\b|\bargon\b/, aliveScore: 95, deadScore: 58 },
+            // Gemini 4 (Carbon, Neon, Hydrogen)
+            { pattern: /\bgemini-4\b|\bcarbon\b|\bneon\b|\bhydrogen\b/, aliveScore: 95, deadScore: 58 },
             { pattern: /\bsonnet\b/, aliveScore: 90, deadScore: 55 },
             // Gemini 3 Pro / Ultra
             { pattern: /\bgemini-3\b/, extraCheck: (l) => /\bpro\b/.test(l) || /\bultra\b/.test(l), aliveScore: 80, deadScore: 50 },

@@ -207,26 +207,18 @@ export const STRATEGY_LABELS = {
     'hybrid': 'Hybrid (Smart Distribution)'
 };
 
-// Gemini-specific limits (Gemini 3.8 / Gemini 4 Argon support up to 65536 output tokens)
+// Gemini-specific limits (Gemini 3.8 / Gemini 4 support up to 65536+ output tokens)
 export const GEMINI_MAX_OUTPUT_TOKENS = 65536;
-
-// Built-in model aliases (e.g. un-tiered Gemini 4 Argon defaults to high)
-export const MODEL_ALIASES = {
-    'gemini-4-argon': 'gemini-4-argon-high',
-    'gemini-4-argon-pro': 'gemini-4-argon-high'
-};
 
 /**
  * Normalize a requested model name by stripping Claude Code context suffixes
- * (e.g. "[1m]", "[2m]") and resolving built-in model aliases.
+ * (e.g. "[1m]", "[2m]").
  * @param {string} modelName - Raw model name from client
  * @returns {string} Normalized model ID for Cloud Code API
  */
 export function normalizeModelName(modelName) {
     if (!modelName || typeof modelName !== 'string') return modelName;
-    const stripped = modelName.trim().replace(/\s*\[(?:1|2)m\]$/i, '').trim();
-    const lower = stripped.toLowerCase();
-    return MODEL_ALIASES[lower] || stripped;
+    return modelName.trim().replace(/\s*\[[^\]]*\]$/i, '').trim();
 }
 
 // Gemini signature handling
@@ -314,9 +306,6 @@ export const ANTIGRAVITY_SYSTEM_INSTRUCTION = `You are Antigravity, a powerful a
 // Only used while its target is still offered; otherwise getFallbackModel()
 // (src/fallback-config.js) derives one from the live model list.
 export const MODEL_FALLBACK_MAP = {
-    'gemini-4-argon-high': 'gemini-4-argon-medium',
-    'gemini-4-argon-medium': 'gemini-4-argon-low',
-    'gemini-4-argon-low': 'claude-sonnet-5-5-high',
     'gemini-3.1-pro-high': 'claude-opus-4-6-thinking',
     'gemini-3.1-pro-low': 'claude-sonnet-4-6',
     'gemini-3-flash': 'claude-sonnet-4-6',
@@ -361,19 +350,6 @@ export const DEFAULT_PRESETS = [
             ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5',
             ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
             CLAUDE_CODE_SUBAGENT_MODEL: 'claude-sonnet-5-5',
-            ENABLE_EXPERIMENTAL_MCP_CLI: 'true'
-        }
-    },
-    {
-        name: 'Gemini 4 Argon (1M)',
-        config: {
-            ANTHROPIC_AUTH_TOKEN: 'test',
-            ANTHROPIC_BASE_URL: 'http://localhost:8080',
-            ANTHROPIC_MODEL: 'gemini-4-argon-high[1m]',
-            ANTHROPIC_DEFAULT_OPUS_MODEL: 'gemini-4-argon-high[1m]',
-            ANTHROPIC_DEFAULT_SONNET_MODEL: 'gemini-4-argon-medium[1m]',
-            ANTHROPIC_DEFAULT_HAIKU_MODEL: 'gemini-4-argon-low[1m]',
-            CLAUDE_CODE_SUBAGENT_MODEL: 'gemini-4-argon-low[1m]',
             ENABLE_EXPERIMENTAL_MCP_CLI: 'true'
         }
     },
@@ -579,7 +555,6 @@ export default {
     CAPACITY_JITTER_MAX_MS,
     MIN_SIGNATURE_LENGTH,
     GEMINI_MAX_OUTPUT_TOKENS,
-    MODEL_ALIASES,
     normalizeModelName,
     GEMINI_SKIP_SIGNATURE,
     GEMINI_SIGNATURE_CACHE_TTL_MS,

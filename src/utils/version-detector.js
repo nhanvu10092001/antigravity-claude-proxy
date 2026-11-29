@@ -12,7 +12,7 @@ import { config } from '../config.js';
  * Three values are tracked:
  *   - "version" field      → X-Client-Version header (API version gate)
  *   - "ideVersion" field   → User-Agent version string
- *   - "cl" (changelist)    → User-Agent cl=<changelist> parameter (required for Gemini 4 Argon+)
+ *   - "cl" (changelist)    → User-Agent cl=<changelist> parameter (required for Gemini 4+)
  *
  * Detection priority (for each):
  *   1. Environment variable override
@@ -21,7 +21,7 @@ import { config } from '../config.js';
  *   4. OS-specific detection (macOS plist / Windows exe)
  *   5. Hardcoded fallback
  *
- * The Cloud Code backend gates newer models (e.g. gemini-4-argon-*) on the
+ * The Cloud Code backend gates newer models (e.g. gemini-4-*) on the
  * User-Agent: it must use the Antigravity Hub format ("antigravity/hub/<version>")
  * with a recent enough version, so an outdated fallback can hide models that the
  * real Antigravity client lists.
@@ -294,7 +294,7 @@ export function resolveUserAgentVersion({ productVersion, localVersion } = {}) {
 /**
  * Generate a simplified User-Agent string used by the Antigravity binary.
  * Format: "antigravity/hub/version os/arch" (Antigravity 2.x Hub family; the
- * backend hides newer models such as gemini-4-argon-* from the legacy
+ * backend hides newer models such as gemini-4-* from the legacy
  * "antigravity/version os/arch" format)
  * @returns {string} The User-Agent string
  */

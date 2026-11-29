@@ -291,7 +291,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             googleRequest.generationConfig.thinkingConfig = thinkingConfig;
         } else if (isGeminiModel) {
             // Gemini thinking config (uses camelCase)
-            // Models like Gemini 4 Argon use thinkingLevel ("LOW" | "MEDIUM" | "HIGH")
+            // Models like Gemini 4 (Carbon, Neon, Hydrogen) use thinkingLevel ("LOW" | "MEDIUM" | "HIGH")
             // (mutually exclusive with thinkingBudget in Antigravity 2.x).
             const thinkingLevel = getGeminiThinkingLevel(modelName, { thinking, effort: effectiveEffort });
             let thinkingConfig;

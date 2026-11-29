@@ -53,7 +53,7 @@ function isOldGemini(modelId) {
 
 /**
  * Whether a model id is a backend placeholder for a model the account can't
- * use (e.g. 'gemini-4-argon-disabled' on free-tier accounts), hidden from the
+ * use (e.g. 'gemini-4-carbon-disabled' on free-tier accounts), hidden from the
  * /v1/models listing since requests to it can't succeed.
  * @param {string} modelId
  * @returns {boolean}

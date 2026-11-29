@@ -27,49 +27,85 @@
     60000
   ],
   "modelMapping": {
-    "Fable 5 argon": {
-      "mapping": "gemini-4-argon-high"
+    "Fable 5 carbon": {
+      "mapping": "gemini-4-carbon-high"
     },
-    "Opus 5 - 3.8 flash": {
-      "mapping": "gemini-3.8-flash-tiered"
+    "Fable 5 carbon high": {
+      "mapping": "gemini-4-carbon-high"
+    },
+    "Fable 5 carbon medium": {
+      "mapping": "gemini-4-carbon-medium"
+    },
+    "Fable 5 carbon low": {
+      "mapping": "gemini-4-carbon-low"
+    },
+    "Opus 5 neon": {
+      "mapping": "gemini-4-neon-high"
+    },
+    "Opus 5 neon xhigh": {
+      "mapping": "gemini-4-neon-xhigh"
+    },
+    "Opus 5 neon high": {
+      "mapping": "gemini-4-neon-high"
+    },
+    "Opus 5 neon medium": {
+      "mapping": "gemini-4-neon-medium"
+    },
+    "Opus 5 neon low": {
+      "mapping": "gemini-4-neon-low"
+    },
+    "Sonnet 5 hydrogen": {
+      "mapping": "gemini-4-hydrogen-tiered-high"
+    },
+    "Sonnet 5 hydrogen xhigh": {
+      "mapping": "gemini-4-hydrogen-tiered-xhigh"
+    },
+    "Sonnet 5 hydrogen high": {
+      "mapping": "gemini-4-hydrogen-high"
+    },
+    "Sonnet 5 hydrogen medium": {
+      "mapping": "gemini-4-hydrogen-medium"
+    },
+    "Sonnet 5 hydrogen low": {
+      "mapping": "gemini-4-hydrogen-low"
+    },
+    "claude-opus-5-5-high": {
+      "pinned": true
+    },
+    "claude-opus-5-5-medium": {
+      "pinned": true
+    },
+    "claude-opus-5-5-low": {
+      "pinned": false
+    },
+    "claude-sonnet-5-5-high": {
+      "pinned": true
+    },
+    "claude-sonnet-5-5-medium": {
+      "pinned": true
+    },
+    "claude-sonnet-5-5-low": {
+      "pinned": false
     },
     "claude-opus-4-6-thinking": {
       "pinned": false
     },
-    "gemini-3.1-pro-high": {
-      "mapping": "gemini-pro-agent",
-      "pinned": true
-    },
-    "gemini-3.1-flash-image": {
+    "claude-sonnet-4-6": {
       "pinned": false
-    },
-    "gemini-3.6-flash-high": {
-      "pinned": false
-    },
-    "gemini-3.6-flash-tiered": {
-      "pinned": true
-    },
-    "claude-haiku-1": {
-      "mapping": "gemini-3.8-flash-tiered"
-    },
-    "claude-haiku-2": {
-      "mapping": "gemini-pro-agent"
-    },
-    "claude-haiku-3": {
-      "mapping": "gemini-3.7-flash-tiered"
     },
     "claude-opus-4-6": {
-      "mapping": "claude-opus-4-6-thinking"
+      "mapping": "claude-opus-5-5-high"
     },
     "claude-opus-4-7": {
-      "mapping": "claude-opus-4-6-thinking"
+      "mapping": "claude-opus-5-5-high"
     },
     "claude-opus-4-8": {
-      "mapping": "claude-opus-4-6-thinking"
+      "mapping": "claude-opus-5-5-high"
     }
   },
+  "openaiThinkingFormat": "reasoning_content",
   "accountSelection": {
-    "strategy": "hybrid",
+    "strategy": "round-robin",
     "healthScore": {
       "initial": 70,
       "successReward": 1,

@@ -17,6 +17,9 @@ log.txt
 # Local config (may contain tokens)
 .claude/
 .deepvcode/
+accounts.json
+settings.json
+server-presets.json
 
 # Runtime data
 data/

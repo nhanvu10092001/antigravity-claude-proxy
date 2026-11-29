@@ -55,7 +55,7 @@ export function clampGeminiThinkingBudget(modelName, budget) {
 
 /**
  * Determine the Gemini ThinkingLevel enum string ("LOW", "MEDIUM", "HIGH")
- * for models that use thinkingLevel instead of thinkingBudget (e.g. Gemini 4 Argon).
+ * for models that use thinkingLevel instead of thinkingBudget (e.g. Gemini 4 Carbon, Neon, Hydrogen).
  * Matches Antigravity 2.x BuildGenerateContentRequest / applyThinkingConfigMutualExclusion,
  * while allowing per-request override via effort or budget_tokens.
  *
@@ -67,7 +67,7 @@ export function clampGeminiThinkingBudget(modelName, budget) {
  */
 export function getGeminiThinkingLevel(modelName, options = {}) {
     const lower = (modelName || '').toLowerCase();
-    if (lower.includes('gemini-4-argon') || /^gemini-4\b/.test(lower)) {
+    if (/^gemini-4\b/.test(lower) || lower.includes('gemini-4-')) {
         const effort = (options?.effort || options?.thinking?.effort || options?.thinking?.level || '').toString().toLowerCase().trim();
         if (effort === 'low' || effort === 'minimal') return 'LOW';
         if (effort === 'medium') return 'MEDIUM';
