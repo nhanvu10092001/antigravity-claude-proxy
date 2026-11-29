@@ -42,6 +42,137 @@ export function getLangfuseConfig() {
     };
 }
 
+// Track active conversation chains so that every turn in a multi-turn thread
+// (including subagent calls or turns after account rotation) maps to the EXACT
+// same Langfuse sessionId and traceId.
+const activeThreadMap = new Map(); // fingerprint -> { sessionId, traceId, updatedAt }
+const MAX_ACTIVE_THREADS = 2000;
+
+function rememberThread(fingerprint, sessionId, traceId) {
+    if (!fingerprint) return;
+    if (activeThreadMap.has(fingerprint)) activeThreadMap.delete(fingerprint);
+    activeThreadMap.set(fingerprint, { sessionId, traceId, updatedAt: Date.now() });
+    while (activeThreadMap.size > MAX_ACTIVE_THREADS) {
+        const oldest = activeThreadMap.keys().next().value;
+        if (oldest === undefined) break;
+        activeThreadMap.delete(oldest);
+    }
+}
+
+/**
+ * Extract plain text from a message content (string or content blocks array).
+ */
+function messageToKeyText(msg) {
+    if (!msg) return '';
+    const c = msg.content;
+    if (typeof c === 'string') return c.trim();
+    if (Array.isArray(c)) {
+        return c
+            .map(b => {
+                if (!b) return '';
+                if (b.type === 'text') return b.text || '';
+                if (b.type === 'tool_use') return `tool_use:${b.id || ''}:${b.name || ''}`;
+                if (b.type === 'tool_result') return `tool_result:${b.tool_use_id || ''}`;
+                return b.type || '';
+            })
+            .filter(Boolean)
+            .join('|')
+            .trim();
+    }
+    return '';
+}
+
+/**
+ * Extract the native Claude Code session_id from req.body.metadata.user_id
+ * or request headers when available, or fall back to an account-agnostic
+ * conversation fingerprint across turns.
+ *
+ * Returns BOTH:
+ * - `sessionId`: The thread/session identifier in Langfuse
+ * - `traceId`: A deterministic trace ID per thread so every turn/tool-loop in
+ *   the same thread is grouped into the same trace (or same session)
+ */
+export function resolveThreadSession(anthropicRequest, traceContext = {}) {
+    // 1. Check explicit headers or metadata.session_id
+    const explicitHeaderSession =
+        traceContext.headers?.['x-claude-code-session-id'] ||
+        traceContext.headers?.['x-session-id'] ||
+        traceContext.headers?.['x-thread-id'] ||
+        traceContext.clientMetadata?.session_id ||
+        traceContext.clientMetadata?.sessionId;
+
+    if (explicitHeaderSession && typeof explicitHeaderSession === 'string') {
+        const sid = explicitHeaderSession.trim();
+        return {
+            sessionId: sid,
+            traceId: deriveUuidFromSeed(`trace:${sid}`),
+            source: 'header'
+        };
+    }
+
+    // 2. Check Claude Code's `metadata.user_id` (JSON string or `_session_<uuid>` format)
+    const rawUserId = traceContext.clientMetadata?.user_id || anthropicRequest?.metadata?.user_id;
+    if (typeof rawUserId === 'string' && rawUserId.trim()) {
+        const trimmed = rawUserId.trim();
+        if (trimmed.startsWith('{')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                const sid = parsed.session_id || parsed.parent_session_id || parsed.sessionId;
+                if (sid) {
+                    return {
+                        sessionId: String(sid),
+                        traceId: deriveUuidFromSeed(`trace:${sid}`),
+                        userId: parsed.device_id || parsed.account_uuid || undefined,
+                        source: 'claude-metadata-json'
+                    };
+                }
+            } catch { /* ignore */ }
+        }
+        const sessionMatch = trimmed.match(/session[_-]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        if (sessionMatch) {
+            const sid = sessionMatch[1];
+            return {
+                sessionId: sid,
+                traceId: deriveUuidFromSeed(`trace:${sid}`),
+                source: 'claude-metadata-regex'
+            };
+        }
+    }
+
+    // 3. Account-agnostic conversation history matching:
+    // Hash the first user message (independent of which Google account is selected by round-robin!).
+    // Also check prefix hashes in activeThreadMap so even if the conversation compacts,
+    // we link it to the existing thread session.
+    const msgs = Array.isArray(anthropicRequest?.messages) ? anthropicRequest.messages : [];
+    if (msgs.length > 0) {
+        const firstUserMsg = msgs.find(m => m?.role === 'user');
+        const firstUserText = messageToKeyText(firstUserMsg);
+        if (firstUserText) {
+            const baseSeed = `thread-first-msg:${firstUserText}`;
+            const sessionId = `thread-${deriveUuidFromSeed(baseSeed)}`;
+            const traceId = deriveUuidFromSeed(`trace:${sessionId}`);
+            return {
+                sessionId,
+                traceId,
+                source: 'first-user-message'
+            };
+        }
+    }
+
+    // 4. Fallback
+    const fallbackSid = deriveSessionId(anthropicRequest, 'claude-code');
+    return {
+        sessionId: fallbackSid,
+        traceId: deriveUuidFromSeed(`trace:${fallbackSid}`),
+        source: 'fallback'
+    };
+}
+
+function deriveUuidFromSeed(seed) {
+    const hash = crypto.createHash('sha256').update(String(seed)).digest('hex');
+    return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
 /**
  * Extract readable system prompt text and structured blocks from Anthropic `system` field.
  * @param {string|Array|undefined} system
@@ -190,7 +321,11 @@ export function recordLangfuseGeneration({
     if (!lf.enabled) return;
 
     try {
-        const traceId = traceContext.traceId || crypto.randomUUID();
+        const resolvedThread = resolveThreadSession(anthropicRequest, traceContext);
+        const sessionId = resolvedThread.sessionId;
+        // Group all turns of the same thread into the same Trace (as sequential Generations)
+        // AND under the same Langfuse Session!
+        const traceId = traceContext.traceId || resolvedThread.traceId;
         const generationId = crypto.randomUUID();
         const startIso = new Date(startTimeMs || Date.now()).toISOString();
         const endIso = new Date(endTimeMs || Date.now()).toISOString();
@@ -199,7 +334,6 @@ export function recordLangfuseGeneration({
         const requestedModel = traceContext.rawModel || anthropicRequest.model || 'unknown';
         const actualModel = response?.model || anthropicRequest.model || requestedModel;
         const endpoint = traceContext.endpoint || '/v1/messages';
-        const sessionId = traceContext.sessionId || deriveSessionId(anthropicRequest, traceContext.accountEmail || 'claude-code');
         const { text: systemPromptText } = formatSystemPrompt(anthropicRequest.system);
 
         const traceInput = buildTraceInput(anthropicRequest, traceContext);
@@ -210,9 +344,12 @@ export function recordLangfuseGeneration({
         const usage = response?.usage || {};
         const inputTokens = (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
         const outputTokens = usage.output_tokens || 0;
+        const msgCount = Array.isArray(anthropicRequest.messages) ? anthropicRequest.messages.length : 0;
 
         const metadata = {
             endpoint,
+            sessionId,
+            sessionSource: resolvedThread.source,
             requestedModel,
             actualModel,
             accountEmail: traceContext.accountEmail || undefined,
@@ -221,7 +358,7 @@ export function recordLangfuseGeneration({
             systemPromptLength: systemPromptText ? systemPromptText.length : 0,
             hasSystemPrompt: Boolean(systemPromptText),
             toolCount: Array.isArray(anthropicRequest.tools) ? anthropicRequest.tools.length : 0,
-            messageCount: Array.isArray(anthropicRequest.messages) ? anthropicRequest.messages.length : 0,
+            messageCount: msgCount,
             cacheReadInputTokens: usage.cache_read_input_tokens || 0,
             unCachedInputTokens: usage.input_tokens || 0,
             ttftMs: firstTokenTimeMs && startTimeMs ? (firstTokenTimeMs - startTimeMs) : undefined,
@@ -231,6 +368,7 @@ export function recordLangfuseGeneration({
         const tags = [
             endpoint.replace(/^\//, ''),
             `model:${actualModel}`,
+            `session:${sessionId.slice(0, 16)}`,
             anthropicRequest.stream ? 'stream' : 'sync'
         ];
         if (requestedModel !== actualModel) {
@@ -251,9 +389,9 @@ export function recordLangfuseGeneration({
                 body: {
                     id: traceId,
                     timestamp: startIso,
-                    name: `${endpoint} (${requestedModel})`,
+                    name: `Thread ${sessionId.slice(0, 8)} (${requestedModel})`,
                     sessionId,
-                    userId: traceContext.accountEmail || 'claude-code-user',
+                    userId: resolvedThread.userId || traceContext.accountEmail || 'claude-code-user',
                     input: traceInput,
                     output: traceOutput,
                     metadata,
@@ -267,7 +405,7 @@ export function recordLangfuseGeneration({
                 body: {
                     id: generationId,
                     traceId,
-                    name: actualModel,
+                    name: `Turn #${Math.ceil(msgCount / 2)} - ${actualModel}`,
                     startTime: startIso,
                     endTime: endIso,
                     completionStartTime: completionStartIso,

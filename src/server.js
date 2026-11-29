@@ -1001,7 +1001,9 @@ app.post('/v1/messages', async (req, res) => {
         const traceContext = {
             endpoint: req.path || '/v1/messages',
             rawModel,
-            userAgent: req.headers['user-agent']
+            userAgent: req.headers['user-agent'],
+            headers: req.headers,
+            clientMetadata: req.body?.metadata
         };
 
         const request = {
@@ -1236,7 +1238,9 @@ app.post(['/v1/chat/completions', '/chat/completions'], async (req, res) => {
         const traceContext = {
             endpoint: req.path || '/v1/chat/completions',
             rawModel,
-            userAgent: req.headers['user-agent']
+            userAgent: req.headers['user-agent'],
+            headers: req.headers,
+            clientMetadata: req.body?.metadata || (req.body?.user ? { user_id: req.body.user } : undefined)
         };
 
         anthropicRequest.model = modelId;
@@ -1339,7 +1343,9 @@ app.post(['/v1/responses', '/responses'], async (req, res) => {
         const traceContext = {
             endpoint: req.path || '/v1/responses',
             rawModel,
-            userAgent: req.headers['user-agent']
+            userAgent: req.headers['user-agent'],
+            headers: req.headers,
+            clientMetadata: req.body?.metadata || (req.body?.user ? { user_id: req.body.user } : undefined)
         };
 
         anthropicRequest.model = modelId;
@@ -1434,7 +1440,9 @@ app.post(['/v1/completions', '/completions'], async (req, res) => {
         const traceContext = {
             endpoint: req.path || '/v1/completions',
             rawModel,
-            userAgent: req.headers['user-agent']
+            userAgent: req.headers['user-agent'],
+            headers: req.headers,
+            clientMetadata: req.body?.metadata || (req.body?.user ? { user_id: req.body.user } : undefined)
         };
 
         anthropicRequest.model = modelId;
